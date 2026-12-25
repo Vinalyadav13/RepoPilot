@@ -51,7 +51,17 @@ RepoPilot combines safe GitHub archive ingestion, AST-aware code chunking, local
 
 ## Screenshots
 
-> Add your screenshots to a `docs/screenshots/` folder and replace the placeholders below.
+### Landing Page
+![RepoPilot Landing Page](docs/screenshots/landing-page.png)
+
+### Repository Dashboard
+![Repository Dashboard](docs/screenshots/repositories.png)
+
+### AI Chat with Citations
+![AI Chat](docs/screenshots/ai-chat.png)
+
+### Repository Overview
+![Repository Overview](docs/screenshots/repository-overview.png)
 
 | View | Preview |
 |---|---|
