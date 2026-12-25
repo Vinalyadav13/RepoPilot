@@ -1,0 +1,37 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local data & databases
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# Frontend (Day 4)
+frontend/node_modules/
+frontend/dist/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Additional generated files
+*.log
+.coverage
+htmlcov/
+.mypy_cache/
+.ruff_cache/
