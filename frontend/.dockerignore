@@ -1,0 +1,25 @@
+# Dependencies and build output
+node_modules/
+dist/
+
+# Environment and secret files
+.env
+.env.*
+
+# Logs
+*.log
+npm-debug.log*
+
+# Test artifacts
+coverage/
+src/test/
+vitest.config.ts
+
+# Git, docs, and editor files
+.git/
+.gitignore
+*.md
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
