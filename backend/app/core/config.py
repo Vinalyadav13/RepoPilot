@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     gemini_embedding_model: str = Field(default="gemini-embedding-001")
     embedding_output_dim: int = Field(default=768, ge=128, le=3072)
     embedding_batch_size: int = Field(default=4, ge=1, le=128)
-    embedding_batch_delay_seconds: float = Field(default=2.0, ge=0.0, le=60.0)
+    embedding_batch_delay_seconds: float = Field(default=5.0, ge=0.0, le=60.0)
     max_cosine_distance: float = Field(default=0.75, ge=0.0, le=2.0)
 
     # Chunking settings (Day 2)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -78,10 +79,10 @@ def test_default_embedding_dimension_is_768() -> None:
     assert EMBEDDING_DIMENSION == 768
     assert DEFAULT_GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
     assert DEFAULT_EMBEDDING_BATCH_SIZE == 4
-    assert DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS == 2.0
+    assert DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS == 5.0
     cfg = Settings()
     assert cfg.embedding_batch_size == 4
-    assert cfg.embedding_batch_delay_seconds == 2.0
+    assert cfg.embedding_batch_delay_seconds == 5.0
 
 
 def test_gemini_lazy_load_reuse_batching_task_types_and_normalization() -> None:
@@ -95,6 +96,7 @@ def test_gemini_lazy_load_reuse_batching_task_types_and_normalization() -> None:
     embedder = Embedder(
         model_name=DEFAULT_GEMINI_EMBEDDING_MODEL,
         batch_size=16,
+        batch_delay_seconds=0.0,
         normalize_embeddings=True,
         expected_dim=768,
         api_key="AIzaFakeKeyForUnitTest1234567890",
@@ -186,18 +188,26 @@ def test_empty_embedding_values_and_count_mismatch_rejected() -> None:
 
 
 def test_retries_transient_rate_limit_and_stops_on_exhaustion() -> None:
+    clock = [0.0]
     sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
     ok_response = SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] * 768)])
     fake_client = _FakeGeminiClient(
         outcomes=[_FakeAPIError(429, "Too many requests"), ok_response]
     )
     embedder = Embedder(
         expected_dim=768,
+        batch_delay_seconds=0.0,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         max_retries=2,
         base_backoff_seconds=0.5,
         client_factory=lambda _k, _t: fake_client,
-        sleep_fn=sleeps.append,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
     )
     vecs = embedder.embed_texts(["chunk"])
     assert len(vecs) == 1
@@ -209,11 +219,13 @@ def test_retries_transient_rate_limit_and_stops_on_exhaustion() -> None:
     )
     exhaust_embedder = Embedder(
         expected_dim=768,
+        batch_delay_seconds=0.0,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         max_retries=1,
         base_backoff_seconds=0.1,
         client_factory=lambda _k, _t: exhaust_client,
         sleep_fn=lambda _d: None,
+        monotonic_fn=lambda: clock[0],
     )
     with pytest.raises(GeminiRateLimitError):
         exhaust_embedder.embed_texts(["chunk"])
@@ -233,32 +245,141 @@ def test_non_retryable_error_fails_immediately() -> None:
 
 
 def test_batch_pacing_sleeps_between_successful_batches_only() -> None:
+    clock = [100.0]
     sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
     fake_client = _FakeGeminiClient(dim=768, fill_value=1.0)
     embedder = Embedder(
         batch_size=4,
-        batch_delay_seconds=2.0,
+        batch_delay_seconds=5.0,
         expected_dim=768,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         client_factory=lambda _k, _t: fake_client,
-        sleep_fn=sleeps.append,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
     )
     # 10 chunks -> batches of [4, 4, 2] -> 2 inter-batch delays (none after last).
     texts = [f"chunk {i}" for i in range(10)]
     vecs = embedder.embed_texts(texts)
     assert len(vecs) == 10
     assert [len(c["contents"]) for c in fake_client.calls] == [4, 4, 2]
-    assert sleeps == [2.0, 2.0]
+    assert sleeps == [5.0, 5.0]
 
-    # Single batch should not sleep at all.
+    # A subsequent immediate request still honors the shared throttle slot.
     sleeps.clear()
     embedder.embed_texts(["a", "b"])
-    assert sleeps == []
+    assert sleeps == [5.0]
+
+
+def test_concurrent_calls_are_spaced_by_shared_monotonic_throttle() -> None:
+    lock = threading.Lock()
+    clock = [10.0]
+    call_times: list[float] = []
+    sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        with lock:
+            return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        with lock:
+            sleeps.append(seconds)
+
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.models = self
+
+        def embed_content(self, *, model: str, contents: list[str], config) -> object:
+            with lock:
+                call_times.append(clock[0])
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents]
+            )
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=5.0,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _RecordingClient(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_monotonic,
+    )
+
+    barrier = threading.Barrier(4)
+    errors: list[Exception] = []
+
+    def worker(idx: int) -> None:
+        try:
+            barrier.wait()
+            embedder.embed_query(f"query {idx}")
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    # Four concurrent calls reserve slots at t=10, 15, 20, 25 -> sleeps [5, 10, 15].
+    assert sorted(sleeps) == [5.0, 10.0, 15.0]
+
+
+def test_retries_pass_through_shared_throttle() -> None:
+    clock = [50.0]
+    sleeps: list[float] = []
+    attempt_times: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    class _FlakyClient:
+        def __init__(self) -> None:
+            self.models = self
+            self.count = 0
+
+        def embed_content(self, *, model: str, contents: list[str], config) -> object:
+            attempt_times.append(clock[0])
+            self.count += 1
+            if self.count == 1:
+                raise _FakeAPIError(429, "Too many requests")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents]
+            )
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=5.0,
+        base_backoff_seconds=1.0,
+        max_retries=2,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FlakyClient(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    vecs = embedder.embed_texts(["chunk"])
+    assert len(vecs) == 1
+    assert attempt_times == [50.0, 55.0]
+    assert sleeps == [5.0]
 
 
 def test_temporary_429_exponential_backoff_and_retry_hints() -> None:
     # Exponential backoff when no retry hint is present.
+    clock = [0.0]
     sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock[0] += seconds
+
     ok_response = SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] * 768)])
     backoff_client = _FakeGeminiClient(
         outcomes=[
@@ -269,11 +390,13 @@ def test_temporary_429_exponential_backoff_and_retry_hints() -> None:
     )
     embedder = Embedder(
         expected_dim=768,
+        batch_delay_seconds=0.0,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         max_retries=2,
         base_backoff_seconds=1.0,
         client_factory=lambda _k, _t: backoff_client,
-        sleep_fn=sleeps.append,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
     )
     assert len(embedder.embed_texts(["chunk"])) == 1
     assert len(backoff_client.calls) == 3
@@ -289,11 +412,13 @@ def test_temporary_429_exponential_backoff_and_retry_hints() -> None:
     )
     header_embedder = Embedder(
         expected_dim=768,
+        batch_delay_seconds=0.0,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         max_retries=2,
         base_backoff_seconds=1.0,
         client_factory=lambda _k, _t: header_client,
-        sleep_fn=sleeps.append,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
     )
     assert len(header_embedder.embed_texts(["chunk"])) == 1
     assert sleeps == [5.0]
@@ -318,11 +443,13 @@ def test_temporary_429_exponential_backoff_and_retry_hints() -> None:
     )
     rpc_embedder = Embedder(
         expected_dim=768,
+        batch_delay_seconds=0.0,
         api_key="AIzaFakeKeyForUnitTest1234567890",
         max_retries=2,
         base_backoff_seconds=1.0,
         client_factory=lambda _k, _t: rpc_client,
-        sleep_fn=sleeps.append,
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
     )
     assert len(rpc_embedder.embed_texts(["chunk"])) == 1
     assert sleeps == [7.5]

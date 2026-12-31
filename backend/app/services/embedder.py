@@ -19,7 +19,7 @@ logger = get_logger(__name__)
 DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_GEMINI_EMBEDDING_DIM = 768
 DEFAULT_EMBEDDING_BATCH_SIZE = 4
-DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS = 2.0
+DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS = 5.0
 EMBEDDING_DIMENSION = DEFAULT_GEMINI_EMBEDDING_DIM
 MAX_RETRY_DELAY_SECONDS = 120.0
 
@@ -116,6 +116,7 @@ class Embedder:
         base_backoff_seconds: float = 1.0,
         client_factory: Callable[[str, float], Any] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        monotonic_fn: Callable[[], float] | None = None,
     ) -> None:
         self._model_name = model_name.strip()
         self._batch_size = max(1, batch_size)
@@ -128,9 +129,12 @@ class Embedder:
         self._base_backoff_seconds = max(0.0, base_backoff_seconds)
         self._client_factory = client_factory or _default_client_factory
         self._sleep_fn = sleep_fn or time.sleep
+        self._monotonic_fn = monotonic_fn or time.monotonic
 
         self._client: Any = None
         self._lock = threading.Lock()
+        self._throttle_lock = threading.Lock()
+        self._next_allowed_time: float | None = None
 
     @property
     def is_loaded(self) -> bool:
@@ -187,6 +191,29 @@ class Embedder:
             return _l2_normalize(vector)
         return vector
 
+    def _acquire_throttle_slot(self) -> None:
+        """Reserve the next allowed request slot using monotonic time."""
+        with self._throttle_lock:
+            now = self._monotonic_fn()
+            earliest = (
+                now
+                if self._next_allowed_time is None
+                else max(now, self._next_allowed_time)
+            )
+            wait_seconds = earliest - now
+            self._next_allowed_time = earliest + self._batch_delay_seconds
+        if wait_seconds > 0.0:
+            self._sleep_fn(wait_seconds)
+
+    def _defer_next_slot(self, delay_seconds: float) -> None:
+        """Push the shared throttle forward to honor backoff or Retry-After."""
+        if delay_seconds <= 0.0:
+            return
+        with self._throttle_lock:
+            target = self._monotonic_fn() + delay_seconds
+            if self._next_allowed_time is None or target > self._next_allowed_time:
+                self._next_allowed_time = target
+
     def _embed_batch(
         self,
         client: Any,
@@ -203,6 +230,7 @@ class Embedder:
 
         last_error: RepoPilotError | None = None
         for attempt in range(self._max_retries + 1):
+            self._acquire_throttle_slot()
             try:
                 response = client.models.embed_content(
                     model=self._model_name,
@@ -227,7 +255,7 @@ class Embedder:
                     if retry_hint is not None
                     else self._base_backoff_seconds * (2**attempt)
                 )
-                self._sleep_fn(delay)
+                self._defer_next_slot(delay)
                 continue
 
             raw_embeddings = getattr(response, "embeddings", None)
@@ -269,8 +297,6 @@ class Embedder:
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
             all_vectors.extend(self._embed_batch(client, batch, task_type=task_type))
-            if self._batch_delay_seconds > 0 and start + self._batch_size < len(texts):
-                self._sleep_fn(self._batch_delay_seconds)
 
         if len(all_vectors) != len(texts):
             raise RepoPilotError(
