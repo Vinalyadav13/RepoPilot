@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,9 +36,17 @@ from app.services.vector_store import VectorStore
 COMMIT_SHA = "a" * 40
 
 
-class _FakeEmbedModel:
-    def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
-        return [[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1) for _ in batch]
+class _FakeEmbedClient:
+    def __init__(self) -> None:
+        self.models = self
+
+    def embed_content(self, *, contents: list[str], **_kwargs) -> object:
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1))
+                for _ in contents
+            ]
+        )
 
 
 class _FakeGemini:
@@ -244,7 +253,10 @@ def test_history_order_cross_repo_isolation_and_continuity(tmp_path: Path) -> No
     )
     init_db(settings.sqlite_db_path)
     store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeEmbedClient(),
+    )
     gemini = _FakeGemini(
         [
             "Turn 1 answer [S1].",
@@ -321,7 +333,10 @@ def test_failed_gemini_call_saves_no_messages(tmp_path: Path) -> None:
     )
     init_db(settings.sqlite_db_path)
     store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeEmbedClient(),
+    )
     gemini = _FakeGemini([GeminiRateLimitError("Rate limit hit")])
     retrieval = RetrievalService(settings=settings, embedder=embedder, vector_store=store)
     rag = RAGService(settings=settings, retrieval_service=retrieval, gemini_service=gemini)

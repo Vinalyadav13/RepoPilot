@@ -34,7 +34,11 @@ router = APIRouter(prefix="/api/repos", tags=["repositories"])
 
 def get_vector_store(settings: Settings = Depends(get_settings)) -> VectorStore:
     """FastAPI dependency returning a VectorStore bound to configured persist dir."""
-    return VectorStore(settings.chroma_persist_dir)
+    return VectorStore(
+        settings.chroma_persist_dir,
+        embedding_model=settings.active_embedding_model,
+        embedding_dim=settings.active_embedding_dim,
+    )
 
 
 @router.post("/ingest", response_model=IngestRepoResponse, status_code=status.HTTP_202_ACCEPTED)

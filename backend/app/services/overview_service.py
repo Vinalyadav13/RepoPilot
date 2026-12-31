@@ -111,7 +111,11 @@ class OverviewService:
     ) -> None:
         self._settings = settings or get_settings()
         self._embedder = embedder or get_embedder(self._settings)
-        self._vector_store = vector_store or VectorStore(self._settings.chroma_persist_dir)
+        self._vector_store = vector_store or VectorStore(
+            self._settings.chroma_persist_dir,
+            embedding_model=self._settings.active_embedding_model,
+            embedding_dim=self._settings.active_embedding_dim,
+        )
         self._gemini_service = gemini_service or get_gemini_service(self._settings)
 
     def _require_ready_repo(self, repo_id: str) -> dict[str, Any]:

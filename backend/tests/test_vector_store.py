@@ -183,3 +183,30 @@ def test_delete_collection_distinguishes_missing_from_real_error(
         assert exc_info.value.error_code == "VECTOR_STORE_ERROR"
     finally:
         store.close()
+
+
+def test_collection_namespacing_prevents_mixing_models_and_dimensions(tmp_path: Path) -> None:
+    legacy = collection_name_for_repo("repo1")
+    gem_768 = collection_name_for_repo("repo1", embedding_model="gemini-embedding-001", embedding_dim=768)
+    gem_512 = collection_name_for_repo("repo1", embedding_model="gemini-embedding-001", embedding_dim=512)
+    minilm_384 = collection_name_for_repo("repo1", embedding_model="all-MiniLM-L6-v2", embedding_dim=384)
+
+    assert len({legacy, gem_768, gem_512, minilm_384}) == 4
+    assert all(3 <= len(n) <= 63 for n in (legacy, gem_768, gem_512, minilm_384))
+    # Deterministic across calls.
+    assert gem_768 == collection_name_for_repo("repo1", embedding_model="gemini-embedding-001", embedding_dim=768)
+
+    persist_dir = str(tmp_path / "chroma_ns")
+    store_local = VectorStore(persist_dir, embedding_model="all-MiniLM-L6-v2", embedding_dim=3)
+    store_gem = VectorStore(persist_dir, embedding_model="gemini-embedding-001", embedding_dim=4)
+    try:
+        store_local.upsert_chunks("repo1", [_chunk("repo1", 0, "local 3d")], [[1.0, 0.0, 0.0]])
+        store_gem.upsert_chunks("repo1", [_chunk("repo1", 0, "gemini 4d")], [[1.0, 0.0, 0.0, 0.0]])
+
+        assert store_local.count("repo1") == 1
+        assert store_gem.count("repo1") == 1
+        assert store_local.query("repo1", [1.0, 0.0, 0.0], top_k=1)[0].content == "local 3d"
+        assert store_gem.query("repo1", [1.0, 0.0, 0.0, 0.0], top_k=1)[0].content == "gemini 4d"
+    finally:
+        store_local.close()
+        store_gem.close()

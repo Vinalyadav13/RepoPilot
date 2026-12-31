@@ -38,8 +38,9 @@ class Settings(BaseSettings):
     max_file_size_kb: int = Field(default=200, ge=1, le=2048)
     github_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
 
-    # Local embedding & vector settings (Day 2)
-    embedding_model: str = Field(default="all-MiniLM-L6-v2")
+    # Embedding & vector settings (Gemini only)
+    gemini_embedding_model: str = Field(default="gemini-embedding-001")
+    embedding_output_dim: int = Field(default=768, ge=128, le=3072)
     embedding_batch_size: int = Field(default=16, ge=1, le=128)
     max_cosine_distance: float = Field(default=0.75, ge=0.0, le=2.0)
 
@@ -82,6 +83,14 @@ class Settings(BaseSettings):
     def has_gemini_key(self) -> bool:
         val = self.gemini_api_key.strip()
         return bool(val) and val != "your_gemini_api_key_here"
+
+    @property
+    def active_embedding_model(self) -> str:
+        return self.gemini_embedding_model.strip()
+
+    @property
+    def active_embedding_dim(self) -> int:
+        return self.embedding_output_dim
 
 
 @lru_cache(maxsize=1)

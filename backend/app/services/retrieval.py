@@ -49,7 +49,11 @@ class RetrievalService:
     ) -> None:
         self._settings = settings or get_settings()
         self._embedder = embedder or get_embedder(self._settings)
-        self._vector_store = vector_store or VectorStore(self._settings.chroma_persist_dir)
+        self._vector_store = vector_store or VectorStore(
+            self._settings.chroma_persist_dir,
+            embedding_model=self._settings.active_embedding_model,
+            embedding_dim=self._settings.active_embedding_dim,
+        )
 
     def retrieve(self, repo_id: str, question: str) -> RetrievalResult:
         """Validate repo/question, embed query, and search only that repo's vectors."""

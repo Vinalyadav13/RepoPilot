@@ -6,6 +6,8 @@ import io
 import zipfile
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.core.config import Settings
@@ -74,16 +76,31 @@ class _FakeGitHubClient:
         return _make_zip(dest_path, self._entries)
 
 
-class _FakeEmbedModel:
+class _FakeEmbedClient:
     def __init__(self, *, fail_on_call: int | None = None) -> None:
         self.calls = 0
         self.fail_on_call = fail_on_call
+        self.models = self
 
-    def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
+    def embed_content(self, *, contents: list[str], **_kwargs) -> object:
         self.calls += 1
         if self.fail_on_call == self.calls:
             raise RuntimeError("simulated embed crash")
-        return [[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1) for _ in batch]
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1))
+                for _ in contents
+            ]
+        )
+
+
+def _fake_embedder(*, batch_size: int = 16, fail_on_call: int | None = None) -> Embedder:
+    fake = _FakeEmbedClient(fail_on_call=fail_on_call)
+    return Embedder(
+        batch_size=batch_size,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: fake,
+    )
 
 
 def _make_settings(tmp_path: Path) -> Settings:
@@ -112,7 +129,7 @@ def test_successful_ingestion_end_to_end(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder(batch_size=2)
 
     service = IngestionService(
         settings=settings,
@@ -140,7 +157,7 @@ def test_failure_during_download_cleans_temp_and_marks_failed(tmp_path: Path) ->
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder()
 
     service = IngestionService(
         settings=settings,
@@ -170,7 +187,7 @@ def test_failure_during_extraction_cleans_temp_and_marks_failed(
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder()
 
     def _boom_extract(*_args, **_kwargs):
         raise UnsafeArchiveError("Archive contains directory traversal ('..').")
@@ -201,7 +218,7 @@ def test_failure_during_chunking_cleans_temp_and_marks_failed(
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder()
 
     def _boom_chunk(*_args, **_kwargs):
         raise RuntimeError("unexpected chunk failure")
@@ -231,7 +248,7 @@ def test_failure_during_second_embed_batch_deletes_partial_collection(tmp_path: 
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
     # 4 chunks with batch_size=2 -> batch 1 stored in Chroma, batch 2 crashes!
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel(fail_on_call=2))
+    embedder = _fake_embedder(batch_size=2, fail_on_call=2)
 
     service = IngestionService(
         settings=settings,
@@ -271,7 +288,7 @@ def test_failure_during_vector_upsert_deletes_partial_collection_and_retry_succe
             return super().upsert_chunks(repo_id, chunks, embeddings, batch_size=batch_size)
 
     flaky_store = _FlakyVectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder(batch_size=2)
 
     service = IngestionService(
         settings=settings,
@@ -310,7 +327,7 @@ def test_no_indexable_files_marks_failed(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder()
 
     service = IngestionService(
         settings=settings,
@@ -333,7 +350,7 @@ def test_direct_reindex_failure_during_fetch_clears_old_chroma_collection(tmp_pa
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder(batch_size=2)
 
     try:
         # Initial successful direct ingestion.
@@ -372,7 +389,7 @@ def test_direct_reindex_failure_during_chunking_clears_old_chroma_collection(
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder(batch_size=2)
 
     try:
         IngestionService(
@@ -423,7 +440,7 @@ def test_preflight_delete_failure_aborts_ingestion_without_downloading(tmp_path:
             )
 
     failing_store = _FailingDeleteStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = _fake_embedder()
 
     try:
         IngestionService(
@@ -463,7 +480,7 @@ def test_cleanup_delete_failure_is_reported_in_error_message(tmp_path: Path) -> 
             return super().delete_collection(repo_id)
 
     store = _FailSecondDeleteStore(settings.chroma_persist_dir)
-    embedder = Embedder(batch_size=2, model_loader=lambda _n: _FakeEmbedModel(fail_on_call=2))
+    embedder = _fake_embedder(batch_size=2, fail_on_call=2)
 
     try:
         IngestionService(

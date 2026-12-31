@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -47,9 +48,17 @@ class _FakeGitHub:
         return len(data)
 
 
-class _FakeModel:
-    def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
-        return [[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1) for _ in batch]
+class _FakeEmbedClient:
+    def __init__(self) -> None:
+        self.models = self
+
+    def embed_content(self, *, contents: list[str], **_kwargs) -> object:
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1))
+                for _ in contents
+            ]
+        )
 
 
 def _make_client(tmp_path: Path):
@@ -60,7 +69,10 @@ def _make_client(tmp_path: Path):
         embedding_batch_size=16,
     )
     store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeModel())
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeEmbedClient(),
+    )
     service = IngestionService(
         settings=settings,
         github_client=_FakeGitHub(),

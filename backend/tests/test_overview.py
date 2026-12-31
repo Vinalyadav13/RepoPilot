@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,9 +55,17 @@ def _valid_overview_json(*, sufficient: bool = True, fenced: bool = False) -> st
     return f"```json\n{text}\n```" if fenced else text
 
 
-class _FakeEmbedModel:
-    def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
-        return [[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1) for _ in batch]
+class _FakeEmbedClient:
+    def __init__(self) -> None:
+        self.models = self
+
+    def embed_content(self, *, contents: list[str], **_kwargs) -> object:
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1))
+                for _ in contents
+            ]
+        )
 
 
 class _FakeGemini:
@@ -95,7 +104,10 @@ def _setup(tmp_path: Path, gemini_outcomes: list[str | Exception]):
     )
     init_db(settings.sqlite_db_path)
     store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeEmbedClient(),
+    )
     gemini = _FakeGemini(gemini_outcomes)
     service = OverviewService(
         settings=settings,

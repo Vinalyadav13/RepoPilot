@@ -44,7 +44,11 @@ class IngestionService:
         self._settings = settings or get_settings()
         self._github_client = github_client or _build_default_github_client(self._settings)
         self._embedder = embedder or get_embedder(self._settings)
-        self._vector_store = vector_store or VectorStore(self._settings.chroma_persist_dir)
+        self._vector_store = vector_store or VectorStore(
+            self._settings.chroma_persist_dir,
+            embedding_model=self._settings.active_embedding_model,
+            embedding_dim=self._settings.active_embedding_dim,
+        )
 
     @property
     def vector_store(self) -> VectorStore:

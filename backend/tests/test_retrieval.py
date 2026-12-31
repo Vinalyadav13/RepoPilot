@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,16 +68,22 @@ def _setup_env(tmp_path: Path, *, query_vec: list[float] | None = None, top_k: i
     store = VectorStore(settings.chroma_persist_dir)
     q_vec = query_vec or _unit_vec(0)
 
-    class _FakeModel:
+    class _FakeEmbedClient:
         def __init__(self) -> None:
             self.queries: list[str] = []
+            self.models = self
 
-        def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
-            self.queries.extend(batch)
-            return [q_vec for _ in batch]
+        def embed_content(self, *, contents: list[str], **_kwargs) -> object:
+            self.queries.extend(contents)
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=q_vec) for _ in contents]
+            )
 
-    fake_model = _FakeModel()
-    embedder = Embedder(model_loader=lambda _n: fake_model)
+    fake_model = _FakeEmbedClient()
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: fake_model,
+    )
     service = RetrievalService(settings=settings, embedder=embedder, vector_store=store)
     return settings, store, service, fake_model
 

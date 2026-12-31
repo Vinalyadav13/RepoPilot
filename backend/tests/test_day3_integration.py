@@ -6,6 +6,7 @@ import io
 import json
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 
@@ -62,9 +63,17 @@ class _FakeGitHub:
         return len(data)
 
 
-class _FakeEmbedModel:
-    def encode(self, batch: list[str], **_kwargs) -> list[list[float]]:
-        return [[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1) for _ in batch]
+class _FakeEmbedClient:
+    def __init__(self) -> None:
+        self.models = self
+
+    def embed_content(self, *, contents: list[str], **_kwargs) -> object:
+        return SimpleNamespace(
+            embeddings=[
+                SimpleNamespace(values=[1.0] + [0.0] * (EMBEDDING_DIMENSION - 1))
+                for _ in contents
+            ]
+        )
 
 
 class _FakeGemini:
@@ -119,7 +128,10 @@ def test_full_backend_workflow_and_reindex_consistency(tmp_path: Path) -> None:
 
     gh = _FakeGitHub()
     store = VectorStore(settings.chroma_persist_dir)
-    embedder = Embedder(model_loader=lambda _n: _FakeEmbedModel())
+    embedder = Embedder(
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeEmbedClient(),
+    )
     gemini = _FakeGemini()
     ingestion = IngestionService(settings=settings, github_client=gh, embedder=embedder, vector_store=store)
     retrieval = RetrievalService(settings=settings, embedder=embedder, vector_store=store)

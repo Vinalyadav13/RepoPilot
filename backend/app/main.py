@@ -46,10 +46,17 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     init_db(settings.sqlite_db_path)
     recovered = recover_interrupted_jobs(settings.sqlite_db_path)
     if recovered:
-        vector_store = VectorStore(settings.chroma_persist_dir)
+        vector_store = VectorStore(
+            settings.chroma_persist_dir,
+            embedding_model=settings.active_embedding_model,
+            embedding_dim=settings.active_embedding_dim,
+        )
+        legacy_store = VectorStore(settings.chroma_persist_dir)
         for repo_id in recovered:
             vector_store.delete_collection(repo_id)
+            legacy_store.delete_collection(repo_id)
         vector_store.close()
+        legacy_store.close()
         logger.info("Marked %d stuck job(s) failed and cleaned ChromaDB collections.", len(recovered))
     _cleanup_temp_dir(settings.temp_dir)
     if not settings.has_gemini_key:

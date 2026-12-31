@@ -1,50 +1,70 @@
-"""Lazy-loaded CPU embedding service using Sentence Transformers."""
+"""Gemini embedding service using the official google-genai SDK."""
 
 from __future__ import annotations
 
+import math
 import threading
+import time
 from collections.abc import Callable
 from typing import Any
 
 from app.core.config import Settings, get_settings
-from app.core.errors import RepoPilotError
+from app.core.errors import GeminiConfigError, RepoPilotError
 from app.core.logging import get_logger
+from app.services.gemini_service import _classify_gemini_exception, _default_client_factory
 
 logger = get_logger(__name__)
 
-EMBEDDING_DIMENSION = 384
+DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
+DEFAULT_GEMINI_EMBEDDING_DIM = 768
+EMBEDDING_DIMENSION = DEFAULT_GEMINI_EMBEDDING_DIM
+
+TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
+TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
 
 
-def _default_model_loader(model_name: str) -> Any:
-    """Import SentenceTransformer lazily so FastAPI startup stays light."""
-    from sentence_transformers import SentenceTransformer
-
-    return SentenceTransformer(model_name, device="cpu")
+def _l2_normalize(vector: list[float]) -> list[float]:
+    """L2-normalize a vector using stdlib math."""
+    norm = math.sqrt(sum(v * v for v in vector))
+    if norm == 0.0:
+        return vector
+    return [v / norm for v in vector]
 
 
 class Embedder:
-    """Thread-safe, lazy-loaded wrapper around SentenceTransformer."""
+    """Thread-safe, lazy-loaded Gemini embedding client wrapper."""
 
     def __init__(
         self,
         *,
-        model_name: str = "all-MiniLM-L6-v2",
+        model_name: str = DEFAULT_GEMINI_EMBEDDING_MODEL,
         batch_size: int = 16,
         normalize_embeddings: bool = True,
-        expected_dim: int = EMBEDDING_DIMENSION,
-        model_loader: Callable[[str], Any] | None = None,
+        expected_dim: int = DEFAULT_GEMINI_EMBEDDING_DIM,
+        api_key: str = "",
+        timeout_seconds: float = 30.0,
+        max_retries: int = 2,
+        base_backoff_seconds: float = 1.0,
+        client_factory: Callable[[str, float], Any] | None = None,
+        sleep_fn: Callable[[float], None] | None = None,
     ) -> None:
-        self._model_name = model_name
+        self._model_name = model_name.strip()
         self._batch_size = max(1, batch_size)
         self._normalize_embeddings = normalize_embeddings
         self._expected_dim = expected_dim
-        self._model_loader = model_loader or _default_model_loader
-        self._model: Any = None
+        self._api_key = api_key.strip()
+        self._timeout_seconds = timeout_seconds
+        self._max_retries = max(0, max_retries)
+        self._base_backoff_seconds = max(0.0, base_backoff_seconds)
+        self._client_factory = client_factory or _default_client_factory
+        self._sleep_fn = sleep_fn or time.sleep
+
+        self._client: Any = None
         self._lock = threading.Lock()
 
     @property
     def is_loaded(self) -> bool:
-        return self._model is not None
+        return self._client is not None
 
     @property
     def model_name(self) -> str:
@@ -58,57 +78,118 @@ class Embedder:
     def expected_dim(self) -> int:
         return self._expected_dim
 
-    def _load_model(self) -> Any:
-        if self._model is not None:
-            return self._model
-        with self._lock:
-            if self._model is not None:
-                return self._model
-            logger.info("Loading embedding model '%s' on CPU...", self._model_name)
-            try:
-                self._model = self._model_loader(self._model_name)
-            except Exception as exc:
-                logger.exception("Failed to load embedding model: %s", type(exc).__name__)
-                raise RepoPilotError(
-                    "Failed to load local embedding model.",
-                    error_code="EMBEDDING_MODEL_ERROR",
-                ) from exc
-            logger.info("Embedding model '%s' loaded.", self._model_name)
-            return self._model
+    def _ensure_api_key(self) -> None:
+        if not self._api_key or self._api_key == "your_gemini_api_key_here":
+            raise GeminiConfigError(
+                "GEMINI_API_KEY is not configured. Set it in the root .env file."
+            )
 
-    def embed_texts(self, texts: list[str]) -> list[list[float]]:
+    def _get_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        with self._lock:
+            if self._client is not None:
+                return self._client
+            self._ensure_api_key()
+            logger.info(
+                "Initializing Gemini embedding client for model '%s' (%dd)...",
+                self._model_name,
+                self._expected_dim,
+            )
+            self._client = self._client_factory(self._api_key, self._timeout_seconds)
+            return self._client
+
+    def _validate_and_normalize(self, raw_vector: Any) -> list[float]:
+        vector = [
+            float(v)
+            for v in (raw_vector.tolist() if hasattr(raw_vector, "tolist") else raw_vector)
+        ]
+        if len(vector) != self._expected_dim:
+            raise RepoPilotError(
+                f"Unexpected embedding dimension {len(vector)}; expected {self._expected_dim}.",
+                error_code="EMBEDDING_DIMENSION_MISMATCH",
+            )
+        if self._normalize_embeddings:
+            return _l2_normalize(vector)
+        return vector
+
+    def _embed_batch(
+        self,
+        client: Any,
+        batch: list[str],
+        *,
+        task_type: str,
+    ) -> list[list[float]]:
+        from google.genai import types
+
+        config = types.EmbedContentConfig(
+            task_type=task_type,
+            output_dimensionality=self._expected_dim,
+        )
+
+        last_error: RepoPilotError | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = client.models.embed_content(
+                    model=self._model_name,
+                    contents=batch,
+                    config=config,
+                )
+            except Exception as exc:
+                classified = _classify_gemini_exception(exc)
+                last_error = classified.error
+                logger.warning(
+                    "Gemini embedding call failed (attempt %d/%d) [%s]: %s",
+                    attempt + 1,
+                    self._max_retries + 1,
+                    classified.error.error_code,
+                    type(exc).__name__,
+                )
+                if not classified.retryable or attempt >= self._max_retries:
+                    raise classified.error from None
+                delay = self._base_backoff_seconds * (2**attempt)
+                self._sleep_fn(delay)
+                continue
+
+            raw_embeddings = getattr(response, "embeddings", None)
+            if not raw_embeddings or len(raw_embeddings) != len(batch):
+                raise RepoPilotError(
+                    "Embedding count did not match input chunk count.",
+                    error_code="EMBEDDING_ERROR",
+                )
+
+            vectors: list[list[float]] = []
+            for item in raw_embeddings:
+                values = getattr(item, "values", None)
+                if values is None:
+                    raise RepoPilotError(
+                        "Gemini returned an empty embedding vector.",
+                        error_code="EMBEDDING_ERROR",
+                    )
+                vectors.append(self._validate_and_normalize(values))
+            return vectors
+
+        raise last_error or RepoPilotError(
+            "Failed to generate Gemini embeddings.",
+            error_code="EMBEDDING_ERROR",
+        )
+
+    def embed_texts(
+        self,
+        texts: list[str],
+        *,
+        task_type: str = TASK_TYPE_DOCUMENT,
+    ) -> list[list[float]]:
         """Embed a list of strings in small batches and validate vector dimensions."""
         if not texts:
             return []
 
-        model = self._load_model()
+        client = self._get_client()
         all_vectors: list[list[float]] = []
 
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
-            try:
-                raw_vectors = model.encode(
-                    batch,
-                    batch_size=self._batch_size,
-                    normalize_embeddings=self._normalize_embeddings,
-                    show_progress_bar=False,
-                    convert_to_numpy=True,
-                )
-            except Exception as exc:
-                logger.exception("Embedding batch failed: %s", type(exc).__name__)
-                raise RepoPilotError(
-                    "Failed to generate embeddings for repository code.",
-                    error_code="EMBEDDING_ERROR",
-                ) from exc
-
-            for vec in raw_vectors:
-                vector = vec.tolist() if hasattr(vec, "tolist") else [float(x) for x in vec]
-                if len(vector) != self._expected_dim:
-                    raise RepoPilotError(
-                        f"Unexpected embedding dimension {len(vector)}; expected {self._expected_dim}.",
-                        error_code="EMBEDDING_DIMENSION_MISMATCH",
-                    )
-                all_vectors.append([float(v) for v in vector])
+            all_vectors.extend(self._embed_batch(client, batch, task_type=task_type))
 
         if len(all_vectors) != len(texts):
             raise RepoPilotError(
@@ -118,14 +199,14 @@ class Embedder:
         return all_vectors
 
     def embed_query(self, text: str) -> list[float]:
-        """Embed a single query string."""
+        """Embed a single query string using RETRIEVAL_QUERY task type."""
         cleaned = text.strip()
         if not cleaned:
             raise RepoPilotError(
                 "Query text cannot be empty.",
                 error_code="VALIDATION_ERROR",
             )
-        return self.embed_texts([cleaned])[0]
+        return self.embed_texts([cleaned], task_type=TASK_TYPE_QUERY)[0]
 
 
 _embedder_instance: Embedder | None = None
@@ -133,7 +214,7 @@ _embedder_lock = threading.Lock()
 
 
 def get_embedder(settings: Settings | None = None) -> Embedder:
-    """Return shared lazy Embedder instance without triggering model download."""
+    """Return shared lazy Gemini Embedder instance configured by Settings."""
     global _embedder_instance
     if _embedder_instance is not None:
         return _embedder_instance
@@ -141,9 +222,19 @@ def get_embedder(settings: Settings | None = None) -> Embedder:
         if _embedder_instance is None:
             cfg = settings or get_settings()
             _embedder_instance = Embedder(
-                model_name=cfg.embedding_model,
+                model_name=cfg.gemini_embedding_model,
                 batch_size=cfg.embedding_batch_size,
                 normalize_embeddings=True,
-                expected_dim=EMBEDDING_DIMENSION,
+                expected_dim=cfg.embedding_output_dim,
+                api_key=cfg.gemini_api_key,
+                timeout_seconds=cfg.gemini_timeout_seconds,
+                max_retries=cfg.gemini_max_retries,
             )
     return _embedder_instance
+
+
+def reset_embedder() -> None:
+    """Clear cached Embedder singleton (intended for tests)."""
+    global _embedder_instance
+    with _embedder_lock:
+        _embedder_instance = None

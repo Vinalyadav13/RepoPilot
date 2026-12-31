@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,11 +37,31 @@ def distance_to_similarity(distance: float) -> float:
     return round(1.0 - float(distance), 4)
 
 
-def collection_name_for_repo(repo_id: str) -> str:
-    """Build a valid ChromaDB collection name (3-63 chars) for a repository ID."""
+def collection_name_for_repo(
+    repo_id: str,
+    *,
+    embedding_model: str | None = None,
+    embedding_dim: int | None = None,
+) -> str:
+    """Build a valid ChromaDB collection name (3-63 chars) for a repository ID.
+
+    When embedding_model and/or embedding_dim are provided, includes a
+    deterministic namespace hash so vectors from different models or dimensions
+    never mix inside the same collection.
+    """
     sanitized = _SAFE_ID_RE.sub("_", repo_id).strip("_-")
     if not sanitized:
         raise ValueError("Repository ID must contain alphanumeric characters.")
+
+    if embedding_model or embedding_dim is not None:
+        model_part = (embedding_model or "default").strip().lower()
+        dim_part = str(embedding_dim) if embedding_dim is not None else "any"
+        ns_hash = hashlib.sha1(f"{model_part}:{dim_part}".encode("utf-8")).hexdigest()[:8]
+        dim_slug = f"{dim_part}d" if embedding_dim is not None else "any"
+        prefix = f"rp_{ns_hash}_{dim_slug}_"
+        max_repo_len = max(1, 63 - len(prefix))
+        return f"{prefix}{sanitized[:max_repo_len]}"
+
     name = f"repopilot_{sanitized}"
     return name[:63]
 
@@ -48,13 +69,28 @@ def collection_name_for_repo(repo_id: str) -> str:
 class VectorStore:
     """Manages per-repository persistent ChromaDB collections using cosine distance."""
 
-    def __init__(self, persist_dir: str) -> None:
+    def __init__(
+        self,
+        persist_dir: str,
+        *,
+        embedding_model: str | None = None,
+        embedding_dim: int | None = None,
+    ) -> None:
         self._persist_dir = Path(persist_dir)
+        self._embedding_model = embedding_model
+        self._embedding_dim = embedding_dim
         self._client: Any = None
 
     @property
     def persist_dir(self) -> Path:
         return self._persist_dir
+
+    def _collection_name(self, repo_id: str) -> str:
+        return collection_name_for_repo(
+            repo_id,
+            embedding_model=self._embedding_model,
+            embedding_dim=self._embedding_dim,
+        )
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -71,7 +107,7 @@ class VectorStore:
 
     def _get_existing_collection(self, repo_id: str) -> Any | None:
         client = self._get_client()
-        name = collection_name_for_repo(repo_id)
+        name = self._collection_name(repo_id)
         try:
             return client.get_collection(name=name)
         except Exception:
@@ -80,7 +116,7 @@ class VectorStore:
     def get_or_create_collection(self, repo_id: str) -> Any:
         """Create or reopen a repo collection explicitly configured for cosine distance."""
         client = self._get_client()
-        name = collection_name_for_repo(repo_id)
+        name = self._collection_name(repo_id)
         return client.get_or_create_collection(
             name=name,
             metadata={"hnsw:space": "cosine"},
@@ -208,7 +244,7 @@ class VectorStore:
         from chromadb.errors import NotFoundError
 
         client = self._get_client()
-        name = collection_name_for_repo(repo_id)
+        name = self._collection_name(repo_id)
         try:
             client.delete_collection(name=name)
             logger.info("Deleted ChromaDB collection '%s'.", name)
