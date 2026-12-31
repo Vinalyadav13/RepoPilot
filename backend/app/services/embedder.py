@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -17,10 +18,77 @@ logger = get_logger(__name__)
 
 DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_GEMINI_EMBEDDING_DIM = 768
+DEFAULT_EMBEDDING_BATCH_SIZE = 4
+DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS = 2.0
 EMBEDDING_DIMENSION = DEFAULT_GEMINI_EMBEDDING_DIM
+MAX_RETRY_DELAY_SECONDS = 120.0
 
 TASK_TYPE_DOCUMENT = "RETRIEVAL_DOCUMENT"
 TASK_TYPE_QUERY = "RETRIEVAL_QUERY"
+
+_RETRY_IN_TEXT_RE = re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)\s*s", re.IGNORECASE)
+_RETRY_DELAY_SECONDS_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*s?\s*$", re.IGNORECASE)
+
+
+def _parse_delay_value(raw: Any) -> float | None:
+    """Parse a numeric or '<n>s' retry delay into bounded non-negative seconds."""
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        if math.isfinite(val) and val >= 0.0:
+            return min(val, MAX_RETRY_DELAY_SECONDS)
+        return None
+    if isinstance(raw, str):
+        match = _RETRY_DELAY_SECONDS_RE.match(raw)
+        if match:
+            val = float(match.group(1))
+            if math.isfinite(val) and val >= 0.0:
+                return min(val, MAX_RETRY_DELAY_SECONDS)
+    return None
+
+
+def _extract_retry_delay_from_payload(payload: Any) -> float | None:
+    """Find Google RPC RetryInfo.retryDelay inside nested dicts/lists."""
+    if isinstance(payload, dict):
+        if "retryDelay" in payload:
+            parsed = _parse_delay_value(payload["retryDelay"])
+            if parsed is not None:
+                return parsed
+        for value in payload.values():
+            found = _extract_retry_delay_from_payload(value)
+            if found is not None:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _extract_retry_delay_from_payload(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _extract_retry_delay_seconds(exc: Exception) -> float | None:
+    """Extract Retry-After header or SDK retryDelay hint when available."""
+    for headers in (
+        getattr(exc, "headers", None),
+        getattr(getattr(exc, "response", None), "headers", None),
+    ):
+        if headers is not None and hasattr(headers, "items"):
+            for key, value in headers.items():
+                if str(key).lower() == "retry-after":
+                    parsed = _parse_delay_value(value)
+                    if parsed is not None:
+                        return parsed
+
+    for attr in ("retry_delay", "details", "response_json"):
+        value = getattr(exc, attr, None)
+        if value is not None:
+            parsed = _parse_delay_value(value) if attr == "retry_delay" else _extract_retry_delay_from_payload(value)
+            if parsed is not None:
+                return parsed
+
+    match = _RETRY_IN_TEXT_RE.search(str(exc))
+    if match:
+        return _parse_delay_value(match.group(1))
+    return None
 
 
 def _l2_normalize(vector: list[float]) -> list[float]:
@@ -38,7 +106,8 @@ class Embedder:
         self,
         *,
         model_name: str = DEFAULT_GEMINI_EMBEDDING_MODEL,
-        batch_size: int = 16,
+        batch_size: int = DEFAULT_EMBEDDING_BATCH_SIZE,
+        batch_delay_seconds: float = DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS,
         normalize_embeddings: bool = True,
         expected_dim: int = DEFAULT_GEMINI_EMBEDDING_DIM,
         api_key: str = "",
@@ -50,6 +119,7 @@ class Embedder:
     ) -> None:
         self._model_name = model_name.strip()
         self._batch_size = max(1, batch_size)
+        self._batch_delay_seconds = max(0.0, batch_delay_seconds)
         self._normalize_embeddings = normalize_embeddings
         self._expected_dim = expected_dim
         self._api_key = api_key.strip()
@@ -73,6 +143,10 @@ class Embedder:
     @property
     def batch_size(self) -> int:
         return self._batch_size
+
+    @property
+    def batch_delay_seconds(self) -> float:
+        return self._batch_delay_seconds
 
     @property
     def expected_dim(self) -> int:
@@ -147,7 +221,12 @@ class Embedder:
                 )
                 if not classified.retryable or attempt >= self._max_retries:
                     raise classified.error from None
-                delay = self._base_backoff_seconds * (2**attempt)
+                retry_hint = _extract_retry_delay_seconds(exc)
+                delay = (
+                    retry_hint
+                    if retry_hint is not None
+                    else self._base_backoff_seconds * (2**attempt)
+                )
                 self._sleep_fn(delay)
                 continue
 
@@ -190,6 +269,8 @@ class Embedder:
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
             all_vectors.extend(self._embed_batch(client, batch, task_type=task_type))
+            if self._batch_delay_seconds > 0 and start + self._batch_size < len(texts):
+                self._sleep_fn(self._batch_delay_seconds)
 
         if len(all_vectors) != len(texts):
             raise RepoPilotError(
@@ -224,6 +305,7 @@ def get_embedder(settings: Settings | None = None) -> Embedder:
             _embedder_instance = Embedder(
                 model_name=cfg.gemini_embedding_model,
                 batch_size=cfg.embedding_batch_size,
+                batch_delay_seconds=cfg.embedding_batch_delay_seconds,
                 normalize_embeddings=True,
                 expected_dim=cfg.embedding_output_dim,
                 api_key=cfg.gemini_api_key,

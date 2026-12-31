@@ -10,11 +10,14 @@ import pytest
 from app.core.config import Settings
 from app.core.errors import (
     GeminiConfigError,
+    GeminiQuotaError,
     GeminiRateLimitError,
     GeminiServiceError,
     RepoPilotError,
 )
 from app.services.embedder import (
+    DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS,
+    DEFAULT_EMBEDDING_BATCH_SIZE,
     DEFAULT_GEMINI_EMBEDDING_DIM,
     DEFAULT_GEMINI_EMBEDDING_MODEL,
     EMBEDDING_DIMENSION,
@@ -27,9 +30,20 @@ from app.services.embedder import (
 
 
 class _FakeAPIError(Exception):
-    def __init__(self, code: int, message: str = "") -> None:
+    def __init__(
+        self,
+        code: int,
+        message: str = "",
+        *,
+        headers: dict[str, str] | None = None,
+        response_json: dict | None = None,
+        details: dict | None = None,
+    ) -> None:
         super().__init__(message)
         self.code = code
+        self.headers = headers
+        self.response_json = response_json
+        self.details = details
 
 
 class _FakeGeminiClient:
@@ -63,6 +77,11 @@ class _FakeGeminiClient:
 def test_default_embedding_dimension_is_768() -> None:
     assert EMBEDDING_DIMENSION == 768
     assert DEFAULT_GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
+    assert DEFAULT_EMBEDDING_BATCH_SIZE == 4
+    assert DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS == 2.0
+    cfg = Settings()
+    assert cfg.embedding_batch_size == 4
+    assert cfg.embedding_batch_delay_seconds == 2.0
 
 
 def test_gemini_lazy_load_reuse_batching_task_types_and_normalization() -> None:
@@ -213,6 +232,127 @@ def test_non_retryable_error_fails_immediately() -> None:
     assert len(fake_client.calls) == 1
 
 
+def test_batch_pacing_sleeps_between_successful_batches_only() -> None:
+    sleeps: list[float] = []
+    fake_client = _FakeGeminiClient(dim=768, fill_value=1.0)
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=2.0,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: fake_client,
+        sleep_fn=sleeps.append,
+    )
+    # 10 chunks -> batches of [4, 4, 2] -> 2 inter-batch delays (none after last).
+    texts = [f"chunk {i}" for i in range(10)]
+    vecs = embedder.embed_texts(texts)
+    assert len(vecs) == 10
+    assert [len(c["contents"]) for c in fake_client.calls] == [4, 4, 2]
+    assert sleeps == [2.0, 2.0]
+
+    # Single batch should not sleep at all.
+    sleeps.clear()
+    embedder.embed_texts(["a", "b"])
+    assert sleeps == []
+
+
+def test_temporary_429_exponential_backoff_and_retry_hints() -> None:
+    # Exponential backoff when no retry hint is present.
+    sleeps: list[float] = []
+    ok_response = SimpleNamespace(embeddings=[SimpleNamespace(values=[1.0] * 768)])
+    backoff_client = _FakeGeminiClient(
+        outcomes=[
+            _FakeAPIError(429, "Too many requests"),
+            _FakeAPIError(429, "Too many requests"),
+            ok_response,
+        ]
+    )
+    embedder = Embedder(
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        max_retries=2,
+        base_backoff_seconds=1.0,
+        client_factory=lambda _k, _t: backoff_client,
+        sleep_fn=sleeps.append,
+    )
+    assert len(embedder.embed_texts(["chunk"])) == 1
+    assert len(backoff_client.calls) == 3
+    assert sleeps == [1.0, 2.0]
+
+    # Respects Retry-After header when present.
+    sleeps.clear()
+    header_client = _FakeGeminiClient(
+        outcomes=[
+            _FakeAPIError(429, "Too many requests", headers={"Retry-After": "5"}),
+            ok_response,
+        ]
+    )
+    header_embedder = Embedder(
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        max_retries=2,
+        base_backoff_seconds=1.0,
+        client_factory=lambda _k, _t: header_client,
+        sleep_fn=sleeps.append,
+    )
+    assert len(header_embedder.embed_texts(["chunk"])) == 1
+    assert sleeps == [5.0]
+
+    # Respects Google RPC RetryInfo.retryDelay in response_json.
+    sleeps.clear()
+    rpc_client = _FakeGeminiClient(
+        outcomes=[
+            _FakeAPIError(
+                429,
+                "RESOURCE_EXHAUSTED",
+                response_json={
+                    "error": {
+                        "details": [
+                            {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7.5s"}
+                        ]
+                    }
+                },
+            ),
+            ok_response,
+        ]
+    )
+    rpc_embedder = Embedder(
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        max_retries=2,
+        base_backoff_seconds=1.0,
+        client_factory=lambda _k, _t: rpc_client,
+        sleep_fn=sleeps.append,
+    )
+    assert len(rpc_embedder.embed_texts(["chunk"])) == 1
+    assert sleeps == [7.5]
+
+
+def test_permanent_daily_quota_exhaustion_is_not_retried() -> None:
+    sleeps: list[float] = []
+    quota_client = _FakeGeminiClient(
+        outcomes=[
+            _FakeAPIError(
+                429,
+                "Quota exceeded for metric: embed_content_requests per day",
+                headers={"Retry-After": "60"},
+            )
+        ]
+    )
+    embedder = Embedder(
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        max_retries=3,
+        base_backoff_seconds=1.0,
+        client_factory=lambda _k, _t: quota_client,
+        sleep_fn=sleeps.append,
+    )
+    with pytest.raises(GeminiQuotaError):
+        embedder.embed_texts(["chunk"])
+    assert len(quota_client.calls) == 1
+    assert sleeps == []
+
+
 def test_get_embedder_uses_gemini_settings() -> None:
     try:
         reset_embedder()
@@ -220,10 +360,12 @@ def test_get_embedder_uses_gemini_settings() -> None:
             gemini_embedding_model="gemini-embedding-001",
             embedding_output_dim=768,
             embedding_batch_size=8,
+            embedding_batch_delay_seconds=3.5,
         )
         embedder = get_embedder(cfg)
         assert embedder.model_name == "gemini-embedding-001"
         assert embedder.expected_dim == 768
         assert embedder.batch_size == 8
+        assert embedder.batch_delay_seconds == 3.5
     finally:
         reset_embedder()
