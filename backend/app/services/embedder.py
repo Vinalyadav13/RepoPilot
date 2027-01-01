@@ -6,6 +6,7 @@ import math
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable
 from typing import Any
 
@@ -20,6 +21,10 @@ DEFAULT_GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 DEFAULT_GEMINI_EMBEDDING_DIM = 768
 DEFAULT_EMBEDDING_BATCH_SIZE = 4
 DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS = 5.0
+DEFAULT_EMBEDDING_MAX_RPM = 60
+DEFAULT_EMBEDDING_MAX_TPM = 20000
+DEFAULT_MAX_BATCH_TOKENS = 4000
+RATE_WINDOW_SECONDS = 60.0
 EMBEDDING_DIMENSION = DEFAULT_GEMINI_EMBEDDING_DIM
 MAX_RETRY_DELAY_SECONDS = 120.0
 
@@ -91,6 +96,13 @@ def _extract_retry_delay_seconds(exc: Exception) -> float | None:
     return None
 
 
+def estimate_tokens(text: str) -> int:
+    """Conservatively estimate input tokens for code/text without extra API calls."""
+    if not text:
+        return 1
+    return max(1, math.ceil(len(text) / 3))
+
+
 def _l2_normalize(vector: list[float]) -> list[float]:
     """L2-normalize a vector using stdlib math."""
     norm = math.sqrt(sum(v * v for v in vector))
@@ -108,6 +120,9 @@ class Embedder:
         model_name: str = DEFAULT_GEMINI_EMBEDDING_MODEL,
         batch_size: int = DEFAULT_EMBEDDING_BATCH_SIZE,
         batch_delay_seconds: float = DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS,
+        max_requests_per_minute: int = DEFAULT_EMBEDDING_MAX_RPM,
+        max_tokens_per_minute: int = DEFAULT_EMBEDDING_MAX_TPM,
+        max_batch_tokens: int | None = None,
         normalize_embeddings: bool = True,
         expected_dim: int = DEFAULT_GEMINI_EMBEDDING_DIM,
         api_key: str = "",
@@ -121,6 +136,14 @@ class Embedder:
         self._model_name = model_name.strip()
         self._batch_size = max(1, batch_size)
         self._batch_delay_seconds = max(0.0, batch_delay_seconds)
+        self._max_requests_per_minute = max(1, max_requests_per_minute)
+        self._max_tokens_per_minute = max(1, max_tokens_per_minute)
+        raw_batch_budget = (
+            min(DEFAULT_MAX_BATCH_TOKENS, self._max_tokens_per_minute)
+            if max_batch_tokens is None
+            else max_batch_tokens
+        )
+        self._max_batch_tokens = max(1, min(raw_batch_budget, self._max_tokens_per_minute))
         self._normalize_embeddings = normalize_embeddings
         self._expected_dim = expected_dim
         self._api_key = api_key.strip()
@@ -135,6 +158,8 @@ class Embedder:
         self._lock = threading.Lock()
         self._throttle_lock = threading.Lock()
         self._next_allowed_time: float | None = None
+        # Each entry is (scheduled_monotonic_timestamp, estimated_input_tokens).
+        self._usage_window: deque[tuple[float, int]] = deque()
 
     @property
     def is_loaded(self) -> bool:
@@ -151,6 +176,18 @@ class Embedder:
     @property
     def batch_delay_seconds(self) -> float:
         return self._batch_delay_seconds
+
+    @property
+    def max_requests_per_minute(self) -> int:
+        return self._max_requests_per_minute
+
+    @property
+    def max_tokens_per_minute(self) -> int:
+        return self._max_tokens_per_minute
+
+    @property
+    def max_batch_tokens(self) -> int:
+        return self._max_batch_tokens
 
     @property
     def expected_dim(self) -> int:
@@ -191,17 +228,63 @@ class Embedder:
             return _l2_normalize(vector)
         return vector
 
-    def _acquire_throttle_slot(self) -> None:
-        """Reserve the next allowed request slot using monotonic time."""
+    def _acquire_throttle_slot(self, estimated_tokens: int) -> None:
+        """Reserve the next allowed request slot under spacing, RPM, and TPM limits."""
+        tokens = max(1, estimated_tokens)
+        if tokens > self._max_tokens_per_minute:
+            logger.warning(
+                "Single embedding input (~%d tokens) exceeds configured TPM budget (%d).",
+                tokens,
+                self._max_tokens_per_minute,
+            )
+
         with self._throttle_lock:
             now = self._monotonic_fn()
-            earliest = (
+            cutoff_now = now - RATE_WINDOW_SECONDS
+            while self._usage_window and self._usage_window[0][0] <= cutoff_now:
+                self._usage_window.popleft()
+
+            candidate = (
                 now
                 if self._next_allowed_time is None
                 else max(now, self._next_allowed_time)
             )
-            wait_seconds = earliest - now
-            self._next_allowed_time = earliest + self._batch_delay_seconds
+
+            while True:
+                cutoff = candidate - RATE_WINDOW_SECONDS
+                active = [entry for entry in self._usage_window if entry[0] > cutoff]
+
+                if len(active) >= self._max_requests_per_minute:
+                    oldest_ts = active[len(active) - self._max_requests_per_minute][0]
+                    next_candidate = oldest_ts + RATE_WINDOW_SECONDS
+                    if next_candidate > candidate:
+                        candidate = next_candidate
+                        continue
+
+                used_tokens = sum(entry[1] for entry in active)
+                if active and used_tokens + tokens > self._max_tokens_per_minute:
+                    if tokens > self._max_tokens_per_minute:
+                        # Single oversized input waits for the current window to drain.
+                        next_candidate = active[-1][0] + RATE_WINDOW_SECONDS
+                    else:
+                        excess = used_tokens + tokens - self._max_tokens_per_minute
+                        freed = 0
+                        next_candidate = candidate
+                        for entry_ts, entry_tokens in active:
+                            freed += entry_tokens
+                            next_candidate = entry_ts + RATE_WINDOW_SECONDS
+                            if freed >= excess:
+                                break
+                    if next_candidate > candidate:
+                        candidate = next_candidate
+                        continue
+
+                break
+
+            wait_seconds = candidate - now
+            self._usage_window.append((candidate, tokens))
+            self._next_allowed_time = candidate + self._batch_delay_seconds
+
         if wait_seconds > 0.0:
             self._sleep_fn(wait_seconds)
 
@@ -228,9 +311,10 @@ class Embedder:
             output_dimensionality=self._expected_dim,
         )
 
+        batch_tokens = sum(estimate_tokens(item) for item in batch)
         last_error: RepoPilotError | None = None
         for attempt in range(self._max_retries + 1):
-            self._acquire_throttle_slot()
+            self._acquire_throttle_slot(batch_tokens)
             try:
                 response = client.models.embed_content(
                     model=self._model_name,
@@ -281,21 +365,42 @@ class Embedder:
             error_code="EMBEDDING_ERROR",
         )
 
+    def _build_batches(self, texts: list[str]) -> list[list[str]]:
+        """Group texts up to batch_size while splitting batches over max_batch_tokens."""
+        batches: list[list[str]] = []
+        current: list[str] = []
+        current_tokens = 0
+
+        for text in texts:
+            item_tokens = estimate_tokens(text)
+            if current and (
+                len(current) >= self._batch_size
+                or current_tokens + item_tokens > self._max_batch_tokens
+            ):
+                batches.append(current)
+                current = []
+                current_tokens = 0
+            current.append(text)
+            current_tokens += item_tokens
+
+        if current:
+            batches.append(current)
+        return batches
+
     def embed_texts(
         self,
         texts: list[str],
         *,
         task_type: str = TASK_TYPE_DOCUMENT,
     ) -> list[list[float]]:
-        """Embed a list of strings in small batches and validate vector dimensions."""
+        """Embed a list of strings in token-aware batches and validate vector dimensions."""
         if not texts:
             return []
 
         client = self._get_client()
         all_vectors: list[list[float]] = []
 
-        for start in range(0, len(texts), self._batch_size):
-            batch = texts[start : start + self._batch_size]
+        for batch in self._build_batches(texts):
             all_vectors.extend(self._embed_batch(client, batch, task_type=task_type))
 
         if len(all_vectors) != len(texts):
@@ -332,6 +437,8 @@ def get_embedder(settings: Settings | None = None) -> Embedder:
                 model_name=cfg.gemini_embedding_model,
                 batch_size=cfg.embedding_batch_size,
                 batch_delay_seconds=cfg.embedding_batch_delay_seconds,
+                max_requests_per_minute=cfg.embedding_max_rpm,
+                max_tokens_per_minute=cfg.embedding_max_tpm,
                 normalize_embeddings=True,
                 expected_dim=cfg.embedding_output_dim,
                 api_key=cfg.gemini_api_key,

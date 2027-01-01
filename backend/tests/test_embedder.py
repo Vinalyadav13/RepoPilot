@@ -19,12 +19,15 @@ from app.core.errors import (
 from app.services.embedder import (
     DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS,
     DEFAULT_EMBEDDING_BATCH_SIZE,
+    DEFAULT_EMBEDDING_MAX_RPM,
+    DEFAULT_EMBEDDING_MAX_TPM,
     DEFAULT_GEMINI_EMBEDDING_DIM,
     DEFAULT_GEMINI_EMBEDDING_MODEL,
     EMBEDDING_DIMENSION,
     TASK_TYPE_DOCUMENT,
     TASK_TYPE_QUERY,
     Embedder,
+    estimate_tokens,
     get_embedder,
     reset_embedder,
 )
@@ -80,9 +83,13 @@ def test_default_embedding_dimension_is_768() -> None:
     assert DEFAULT_GEMINI_EMBEDDING_MODEL == "gemini-embedding-001"
     assert DEFAULT_EMBEDDING_BATCH_SIZE == 4
     assert DEFAULT_EMBEDDING_BATCH_DELAY_SECONDS == 5.0
+    assert DEFAULT_EMBEDDING_MAX_RPM == 60
+    assert DEFAULT_EMBEDDING_MAX_TPM == 20000
     cfg = Settings()
     assert cfg.embedding_batch_size == 4
     assert cfg.embedding_batch_delay_seconds == 5.0
+    assert cfg.embedding_max_rpm == 60
+    assert cfg.embedding_max_tpm == 20000
 
 
 def test_gemini_lazy_load_reuse_batching_task_types_and_normalization() -> None:
@@ -488,11 +495,202 @@ def test_get_embedder_uses_gemini_settings() -> None:
             embedding_output_dim=768,
             embedding_batch_size=8,
             embedding_batch_delay_seconds=3.5,
+            embedding_max_rpm=45,
+            embedding_max_tpm=15000,
         )
         embedder = get_embedder(cfg)
         assert embedder.model_name == "gemini-embedding-001"
         assert embedder.expected_dim == 768
         assert embedder.batch_size == 8
         assert embedder.batch_delay_seconds == 3.5
+        assert embedder.max_requests_per_minute == 45
+        assert embedder.max_tokens_per_minute == 15000
     finally:
         reset_embedder()
+
+
+def test_estimate_tokens_is_conservative() -> None:
+    assert estimate_tokens("") == 1
+    assert estimate_tokens("a") == 1
+    assert estimate_tokens("abcd") == 2
+    assert estimate_tokens("x" * 300) == 100
+
+
+def test_dynamic_batch_splitting_respects_token_budget() -> None:
+    fake_client = _FakeGeminiClient(dim=768, fill_value=1.0)
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=0.0,
+        max_tokens_per_minute=20000,
+        max_batch_tokens=200,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: fake_client,
+    )
+    # Each text is 300 chars -> ~100 tokens; max_batch_tokens=200 -> batches of [2, 2, 1].
+    texts = ["x" * 300 for _ in range(5)]
+    vecs = embedder.embed_texts(texts)
+    assert len(vecs) == 5
+    assert [len(c["contents"]) for c in fake_client.calls] == [2, 2, 1]
+
+    # Single oversized text (> max_batch_tokens) still executes alone without looping.
+    fake_client.calls.clear()
+    embedder.embed_texts(["y" * 900, "z" * 30])
+    assert [len(c["contents"]) for c in fake_client.calls] == [1, 1]
+
+
+def test_rolling_rpm_counts_api_calls_not_batch_items() -> None:
+    clock = [0.0]
+    call_times: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.models = self
+
+        def embed_content(self, *, model: str, contents: list[str], config) -> object:
+            call_times.append(clock[0])
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents]
+            )
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=0.0,
+        max_requests_per_minute=2,
+        max_tokens_per_minute=20000,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _RecordingClient(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    # 12 tiny items -> 3 API calls of 4 items each.
+    # RPM=2 allows call 1 (t=0) and call 2 (t=0) despite 8 items total; call 3 waits until t=60.
+    vecs = embedder.embed_texts(["a"] * 12)
+    assert len(vecs) == 12
+    assert call_times == [0.0, 0.0, 60.0]
+
+
+def test_rolling_tpm_waits_for_60s_window_to_free_tokens() -> None:
+    clock = [10.0]
+    call_times: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    class _RecordingClient:
+        def __init__(self) -> None:
+            self.models = self
+
+        def embed_content(self, *, model: str, contents: list[str], config) -> object:
+            call_times.append(clock[0])
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents]
+            )
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=5.0,
+        max_requests_per_minute=60,
+        max_tokens_per_minute=250,
+        max_batch_tokens=200,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _RecordingClient(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    # 3 chunks of 450 chars (~150 tokens each) -> 3 separate calls.
+    # Call 1 at t=10 (150 tok). Call 2 cannot fit (150+150 > 250) -> waits until t=70.
+    # Call 3 waits until t=130.
+    embedder.embed_texts(["x" * 450] * 3)
+    assert call_times == [10.0, 70.0, 130.0]
+
+
+def test_concurrent_calls_respect_rolling_tpm_limit() -> None:
+    lock = threading.Lock()
+    clock = [0.0]
+    scheduled_sleeps: list[float] = []
+
+    def fake_monotonic() -> float:
+        with lock:
+            return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        with lock:
+            scheduled_sleeps.append(seconds)
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=0.0,
+        max_requests_per_minute=60,
+        max_tokens_per_minute=200,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FakeGeminiClient(dim=768, fill_value=1.0),
+        sleep_fn=fake_sleep,
+        monotonic_fn=fake_monotonic,
+    )
+
+    barrier = threading.Barrier(3)
+    errors: list[Exception] = []
+
+    def worker(_idx: int) -> None:
+        try:
+            barrier.wait()
+            # 300 chars -> ~100 tokens each; TPM=200 allows 2 at t=0, 3rd waits 60s.
+            embedder.embed_query("q" * 300)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert sorted(scheduled_sleeps) == [60.0]
+
+
+def test_retries_consume_rpm_and_tpm_budget() -> None:
+    clock = [0.0]
+    attempt_times: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    class _FlakyClient:
+        def __init__(self) -> None:
+            self.models = self
+            self.count = 0
+
+        def embed_content(self, *, model: str, contents: list[str], config) -> object:
+            attempt_times.append(clock[0])
+            self.count += 1
+            if self.count == 1:
+                raise _FakeAPIError(429, "Too many requests")
+            return SimpleNamespace(
+                embeddings=[SimpleNamespace(values=[1.0] * 768) for _ in contents]
+            )
+
+    embedder = Embedder(
+        batch_size=4,
+        batch_delay_seconds=5.0,
+        max_requests_per_minute=60,
+        max_tokens_per_minute=200,
+        base_backoff_seconds=1.0,
+        max_retries=2,
+        expected_dim=768,
+        api_key="AIzaFakeKeyForUnitTest1234567890",
+        client_factory=lambda _k, _t: _FlakyClient(),
+        sleep_fn=fake_sleep,
+        monotonic_fn=lambda: clock[0],
+    )
+    # Attempt 1 at t=0 (~150 tokens) fails 429; retry must wait until window frees at t=60.
+    vecs = embedder.embed_texts(["x" * 450])
+    assert len(vecs) == 1
+    assert attempt_times == [0.0, 60.0]
