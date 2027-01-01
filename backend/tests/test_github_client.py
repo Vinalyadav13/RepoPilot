@@ -15,6 +15,7 @@ from app.core.errors import (
     RepoNotFoundError,
     RepoTooLargeError,
     UpstreamRateLimitError,
+    UpstreamServiceError,
 )
 from app.services.github_client import (
     GitHubClient,
@@ -226,3 +227,120 @@ class TestGitHubClient:
             client.download_zipball(GitHubRepoRef("octocat", "hello"), SAMPLE_SHA, dest)
         assert not dest.exists()
         assert not dest.with_suffix(".zip.part").exists()
+
+    def test_invalid_token_401_retries_once_without_auth(self, tmp_path: Path) -> None:
+        zip_bytes = _make_sample_zip_bytes()
+        seen_auth: list[tuple[str, str | None]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            auth = request.headers.get("Authorization")
+            seen_auth.append((request.url.path, auth))
+            if auth is not None:
+                return httpx.Response(401, json={"message": "Bad credentials"})
+            if request.url.path == "/repos/octocat/hello":
+                return httpx.Response(
+                    200,
+                    json={
+                        "name": "hello",
+                        "owner": {"login": "octocat"},
+                        "private": False,
+                        "default_branch": "main",
+                    },
+                )
+            if request.url.path == "/repos/octocat/hello/commits/main":
+                return httpx.Response(200, json={"sha": SAMPLE_SHA})
+            if request.url.path == f"/repos/octocat/hello/zipball/{SAMPLE_SHA}":
+                return httpx.Response(
+                    302,
+                    headers={
+                        "Location": f"https://codeload.github.com/octocat/hello/legacy.zip/{SAMPLE_SHA}"
+                    },
+                )
+            if request.url.host == "codeload.github.com":
+                return httpx.Response(
+                    200,
+                    content=zip_bytes,
+                    headers={"Content-Length": str(len(zip_bytes))},
+                )
+            return httpx.Response(404)
+
+        client = GitHubClient(
+            github_token="ghp_expired_or_invalid",
+            transport=httpx.MockTransport(handler),
+        )
+        ref = GitHubRepoRef(owner="octocat", name="hello")
+        meta = client.fetch_repo_metadata(ref)
+        sha = client.resolve_commit_sha(ref, meta.default_branch)
+        dest = tmp_path / "repo.zip"
+        size = client.download_zipball(ref, sha, dest)
+
+        assert meta.default_branch == "main"
+        assert sha == SAMPLE_SHA
+        assert size == len(zip_bytes)
+        assert dest.read_bytes() == zip_bytes
+        assert seen_auth == [
+            ("/repos/octocat/hello", "Bearer ghp_expired_or_invalid"),
+            ("/repos/octocat/hello", None),
+            ("/repos/octocat/hello/commits/main", "Bearer ghp_expired_or_invalid"),
+            ("/repos/octocat/hello/commits/main", None),
+            (f"/repos/octocat/hello/zipball/{SAMPLE_SHA}", "Bearer ghp_expired_or_invalid"),
+            (f"/repos/octocat/hello/zipball/{SAMPLE_SHA}", None),
+            (f"/octocat/hello/legacy.zip/{SAMPLE_SHA}", None),
+        ]
+
+    def test_persistent_401_raises_after_single_unauthenticated_retry(self) -> None:
+        calls: list[str | None] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            calls.append(request.headers.get("Authorization"))
+            return httpx.Response(401, json={"message": "Unauthorized"})
+
+        client = GitHubClient(
+            github_token="ghp_invalid",
+            transport=httpx.MockTransport(handler),
+        )
+        with pytest.raises(UpstreamServiceError):
+            client.fetch_repo_metadata(GitHubRepoRef("octocat", "hello"))
+        assert calls == ["Bearer ghp_invalid", None]
+
+    def test_401_without_token_does_not_retry(self) -> None:
+        calls = 0
+
+        def handler(_request: httpx.Request) -> httpx.Response:
+            nonlocal calls
+            calls += 1
+            return httpx.Response(401, json={"message": "Unauthorized"})
+
+        client = GitHubClient(transport=httpx.MockTransport(handler))
+        with pytest.raises(UpstreamServiceError):
+            client.fetch_repo_metadata(GitHubRepoRef("octocat", "hello"))
+        assert calls == 1
+
+    def test_429_and_rate_limit_403_not_retried_without_auth(self) -> None:
+        calls: list[str | None] = []
+
+        def handler_429(request: httpx.Request) -> httpx.Response:
+            calls.append(request.headers.get("Authorization"))
+            return httpx.Response(429)
+
+        client_429 = GitHubClient(
+            github_token="ghp_valid_token",
+            transport=httpx.MockTransport(handler_429),
+        )
+        with pytest.raises(UpstreamRateLimitError):
+            client_429.fetch_repo_metadata(GitHubRepoRef("octocat", "hello"))
+        assert calls == ["Bearer ghp_valid_token"]
+
+        calls.clear()
+
+        def handler_403(request: httpx.Request) -> httpx.Response:
+            calls.append(request.headers.get("Authorization"))
+            return httpx.Response(403, headers={"X-RateLimit-Remaining": "0"})
+
+        client_403 = GitHubClient(
+            github_token="ghp_valid_token",
+            transport=httpx.MockTransport(handler_403),
+        )
+        with pytest.raises(UpstreamRateLimitError):
+            client_403.fetch_repo_metadata(GitHubRepoRef("octocat", "hello"))
+        assert calls == ["Bearer ghp_valid_token"]

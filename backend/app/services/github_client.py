@@ -214,12 +214,32 @@ class GitHubClient:
             transport=self._transport,
         )
 
+    def _get_with_auth_fallback(
+        self,
+        client: httpx.Client,
+        url: str,
+        *,
+        context: str,
+    ) -> httpx.Response:
+        """Send a GitHub GET request; retry once unauthenticated on 401."""
+        include_auth = self._github_token is not None
+        response = client.get(url, headers=self._build_headers(include_auth=include_auth))
+        if response.status_code == 401 and include_auth:
+            logger.warning(
+                "GitHub API returned 401 while %s; retrying once without GITHUB_TOKEN.",
+                context,
+            )
+            response = client.get(url, headers=self._build_headers(include_auth=False))
+        return response
+
     def fetch_repo_metadata(self, ref: GitHubRepoRef) -> RepoMetadata:
         """API call 1/3: fetch repository metadata and default branch."""
         url = f"{GITHUB_API_BASE}/repos/{quote(ref.owner, safe='')}/{quote(ref.name, safe='')}"
         try:
             with self._new_client() as client:
-                response = client.get(url, headers=self._build_headers())
+                response = self._get_with_auth_fallback(
+                    client, url, context="fetching repository metadata"
+                )
         except httpx.TimeoutException as exc:
             raise UpstreamServiceError("Timed out contacting GitHub API.") from exc
         except httpx.RequestError as exc:
@@ -256,7 +276,9 @@ class GitHubClient:
         )
         try:
             with self._new_client() as client:
-                response = client.get(url, headers=self._build_headers())
+                response = self._get_with_auth_fallback(
+                    client, url, context="resolving commit SHA"
+                )
         except httpx.TimeoutException as exc:
             raise UpstreamServiceError("Timed out resolving repository commit SHA.") from exc
         except httpx.RequestError as exc:
@@ -292,52 +314,68 @@ class GitHubClient:
 
         try:
             with self._new_client() as client:
+                retried_unauth = False
                 for _hop in range(MAX_REDIRECTS + 1):
                     # Send token only to api.github.com, never to CDN redirects.
-                    send_auth = current_url.host.lower() == "api.github.com"
+                    send_auth = (
+                        self._github_token is not None
+                        and not retried_unauth
+                        and current_url.host.lower() == "api.github.com"
+                    )
                     headers = self._build_headers(include_auth=send_auth)
 
-                    with client.stream("GET", current_url, headers=headers) as response:
-                        if response.status_code in REDIRECT_STATUS_CODES:
-                            location = response.headers.get("Location")
-                            if not location:
-                                raise InvalidRedirectError(
-                                    "GitHub redirect response is missing Location header."
+                    for _attempt in range(2):
+                        with client.stream("GET", current_url, headers=headers) as response:
+                            if response.status_code == 401 and send_auth:
+                                logger.warning(
+                                    "GitHub API returned 401 while downloading ZIP archive; "
+                                    "retrying once without GITHUB_TOKEN."
                                 )
-                            next_url = current_url.join(location)
-                            current_url = validate_redirect_url(str(next_url))
-                            continue
+                                retried_unauth = True
+                                send_auth = False
+                                headers = self._build_headers(include_auth=False)
+                                continue
 
-                        _raise_for_github_status(response, context="downloading ZIP archive")
+                            if response.status_code in REDIRECT_STATUS_CODES:
+                                location = response.headers.get("Location")
+                                if not location:
+                                    raise InvalidRedirectError(
+                                        "GitHub redirect response is missing Location header."
+                                    )
+                                next_url = current_url.join(location)
+                                current_url = validate_redirect_url(str(next_url))
+                                break
 
-                        content_length = response.headers.get("Content-Length")
-                        if content_length and content_length.isdigit():
-                            if int(content_length) > self._max_repo_size_bytes:
-                                limit_mb = self._max_repo_size_bytes // (1024 * 1024)
-                                raise RepoTooLargeError(
-                                    f"Repository archive exceeds the {limit_mb} MB limit."
-                                )
+                            _raise_for_github_status(response, context="downloading ZIP archive")
 
-                        total_bytes = 0
-                        with part_path.open("wb") as out_file:
-                            for chunk in response.iter_bytes(chunk_size=STREAM_CHUNK_SIZE):
-                                total_bytes += len(chunk)
-                                if total_bytes > self._max_repo_size_bytes:
+                            content_length = response.headers.get("Content-Length")
+                            if content_length and content_length.isdigit():
+                                if int(content_length) > self._max_repo_size_bytes:
                                     limit_mb = self._max_repo_size_bytes // (1024 * 1024)
                                     raise RepoTooLargeError(
-                                        f"Repository archive exceeded the {limit_mb} MB limit."
+                                        f"Repository archive exceeds the {limit_mb} MB limit."
                                     )
-                                out_file.write(chunk)
 
-                        os.replace(part_path, dest_path)
-                        logger.info(
-                            "Downloaded %s/%s@%s (%d bytes).",
-                            ref.owner,
-                            ref.name,
-                            commit_sha[:7],
-                            total_bytes,
-                        )
-                        return total_bytes
+                            total_bytes = 0
+                            with part_path.open("wb") as out_file:
+                                for chunk in response.iter_bytes(chunk_size=STREAM_CHUNK_SIZE):
+                                    total_bytes += len(chunk)
+                                    if total_bytes > self._max_repo_size_bytes:
+                                        limit_mb = self._max_repo_size_bytes // (1024 * 1024)
+                                        raise RepoTooLargeError(
+                                            f"Repository archive exceeded the {limit_mb} MB limit."
+                                        )
+                                    out_file.write(chunk)
+
+                            os.replace(part_path, dest_path)
+                            logger.info(
+                                "Downloaded %s/%s@%s (%d bytes).",
+                                ref.owner,
+                                ref.name,
+                                commit_sha[:7],
+                                total_bytes,
+                            )
+                            return total_bytes
 
                 raise InvalidRedirectError("Too many redirects while downloading repository ZIP.")
         except (httpx.TimeoutException, httpx.RequestError) as exc:
