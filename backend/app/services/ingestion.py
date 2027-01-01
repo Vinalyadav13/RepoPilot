@@ -130,11 +130,18 @@ class IngestionService:
                 )
 
             # Stage 3: Embed in small batches and persist to ChromaDB.
-            update_repository_fields(db_path, repo_id, status="embedding")
+            total_chunks = len(all_chunks)
+            update_repository_fields(
+                db_path,
+                repo_id,
+                status="embedding",
+                total_chunks=total_chunks,
+                embedded_chunks=0,
+            )
 
             batch_size = self._settings.embedding_batch_size
             total_stored = 0
-            for start in range(0, len(all_chunks), batch_size):
+            for start in range(0, total_chunks, batch_size):
                 chunk_batch = all_chunks[start : start + batch_size]
                 texts = [chunk.embedding_text for chunk in chunk_batch]
                 vectors = self._embedder.embed_texts(texts)
@@ -143,6 +150,11 @@ class IngestionService:
                     chunk_batch,
                     vectors,
                     batch_size=len(chunk_batch),
+                )
+                update_repository_fields(
+                    db_path,
+                    repo_id,
+                    embedded_chunks=total_stored,
                 )
 
             # Stage 4: Commit final ready state only after all vectors persist.

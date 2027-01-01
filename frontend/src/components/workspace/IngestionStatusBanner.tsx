@@ -15,22 +15,24 @@ const STAGES: Array<{ key: RepoStatus; label: string }> = [
 
 export interface IngestionStatusBannerProps {
   repository: Repository;
-  timedOutPolling: boolean;
   retrying: boolean;
   onRetry: () => void;
-  onRefreshStatus: () => void;
 }
 
 export function IngestionStatusBanner({
   repository,
-  timedOutPolling,
   retrying,
   onRetry,
-  onRefreshStatus,
 }: IngestionStatusBannerProps) {
   const statusMeta = getRepoStatusMeta(repository.status);
   const active = isIngestionActive(repository.status);
   const currentIdx = STAGES.findIndex((s) => s.key === repository.status);
+  const totalChunks = repository.total_chunks ?? 0;
+  const embeddedChunks = Math.min(repository.embedded_chunks ?? 0, totalChunks);
+  const hasEmbeddingProgress = repository.status === "embedding" && totalChunks > 0;
+  const progressPercent = hasEmbeddingProgress
+    ? Math.round((embeddedChunks / totalChunks) * 100)
+    : 0;
 
   if (repository.status === "ready") {
     return null;
@@ -59,16 +61,6 @@ export function IngestionStatusBanner({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {timedOutPolling && active && (
-            <Button
-              variant="secondary"
-              size="sm"
-              onClick={onRefreshStatus}
-              leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-            >
-              Check Status
-            </Button>
-          )}
           {repository.status === "failed" && (
             <Button
               variant="primary"
@@ -83,7 +75,7 @@ export function IngestionStatusBanner({
         </div>
       </div>
 
-      {/* Honest stage stepper (no fake percentages) */}
+      {/* Stage stepper */}
       {repository.status !== "failed" && (
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           {STAGES.map((stage, idx) => {
@@ -114,10 +106,28 @@ export function IngestionStatusBanner({
         </div>
       )}
 
-      {timedOutPolling && active && (
-        <p className="text-xs text-warning">
-          Automatic status polling paused after 5 minutes. Click &ldquo;Check Status&rdquo; to refresh manually.
-        </p>
+      {hasEmbeddingProgress && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs text-text-secondary font-mono">
+            <span>
+              Embedding {embeddedChunks} / {totalChunks} chunks
+            </span>
+            <span>{progressPercent}%</span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Embedding progress"
+            aria-valuenow={progressPercent}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="h-2 w-full overflow-hidden rounded-full bg-bg border border-border"
+          >
+            <div
+              className="h-full bg-accent transition-all duration-300"
+              style={{ width: `${progressPercent}%` }}
+            />
+          </div>
+        </div>
       )}
     </Card>
   );

@@ -52,7 +52,6 @@ export function RepositoryWorkspacePage() {
     repository,
     loading,
     error,
-    timedOutPolling,
     refresh,
   } = useRepositoryStatus(repoId);
 
@@ -191,10 +190,8 @@ export function RepositoryWorkspacePage() {
           {/* Ingestion Status Banner (when pending/fetching/chunking/embedding/failed) */}
           <IngestionStatusBanner
             repository={repository}
-            timedOutPolling={timedOutPolling}
             retrying={retrying}
             onRetry={() => void handleReindex()}
-            onRefreshStatus={() => void refresh()}
           />
 
           {/* Workspace Tabs */}

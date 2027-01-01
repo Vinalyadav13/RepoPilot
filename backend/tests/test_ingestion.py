@@ -131,12 +131,31 @@ def test_successful_ingestion_end_to_end(tmp_path: Path) -> None:
     vector_store = VectorStore(settings.chroma_persist_dir)
     embedder = _fake_embedder(batch_size=2)
 
+    observed_progress: list[tuple[str, int, int]] = []
+    real_upsert = vector_store.upsert_chunks
+
+    def _spy_upsert(*args, **kwargs):
+        result = real_upsert(*args, **kwargs)
+        # Snapshot DB right after each batch upsert returns via wrapper in test below.
+        return result
+
     service = IngestionService(
         settings=settings,
         github_client=_FakeGitHubClient(),
         embedder=embedder,
         vector_store=vector_store,
     )
+    orig_embed = embedder.embed_texts
+
+    def _spy_embed(texts, **kwargs):
+        row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert row is not None
+        observed_progress.append((row["status"], row["embedded_chunks"], row["total_chunks"]))
+        return orig_embed(texts, **kwargs)
+
+    embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+    vector_store.upsert_chunks = _spy_upsert  # type: ignore[method-assign]
+
     try:
         service.run_ingestion("repo1", url)
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
@@ -146,9 +165,18 @@ def test_successful_ingestion_end_to_end(tmp_path: Path) -> None:
         assert row["file_count"] == 2
         assert row["skipped_file_count"] == 1  # .env excluded
         assert row["chunk_count"] == vector_store.count("repo1")
+        assert row["total_chunks"] == row["chunk_count"]
+        assert row["embedded_chunks"] == row["chunk_count"]
         assert row["chunk_count"] >= 3
         assert row["error_message"] is None
         assert not (Path(settings.temp_dir) / "repo1").exists()
+
+        # Verify progressive embedded_chunks updates across batches.
+        assert len(observed_progress) >= 2
+        assert observed_progress[0][0] == "embedding"
+        assert observed_progress[0][1] == 0
+        assert observed_progress[0][2] == row["chunk_count"]
+        assert observed_progress[1][1] > observed_progress[0][1]
     finally:
         vector_store.close()
 

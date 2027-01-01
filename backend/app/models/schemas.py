@@ -24,6 +24,8 @@ class RepoResponse(BaseModel):
     status: str
     file_count: int = 0
     chunk_count: int = 0
+    total_chunks: int = 0
+    embedded_chunks: int = 0
     skipped_file_count: int = 0
     error_message: str | None = None
     created_at: str

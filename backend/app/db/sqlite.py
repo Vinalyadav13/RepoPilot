@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS repositories (
     status TEXT NOT NULL DEFAULT 'pending',
     file_count INTEGER NOT NULL DEFAULT 0,
     chunk_count INTEGER NOT NULL DEFAULT 0,
+    total_chunks INTEGER NOT NULL DEFAULT 0,
+    embedded_chunks INTEGER NOT NULL DEFAULT 0,
     skipped_file_count INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
     overview_json TEXT,
@@ -64,6 +66,11 @@ CREATE TABLE IF NOT EXISTS citations (
 CREATE INDEX IF NOT EXISTS idx_citations_message_id ON citations (message_id);
 """
 
+_REPO_MIGRATIONS: list[tuple[str, str]] = [
+    ("total_chunks", "INTEGER NOT NULL DEFAULT 0"),
+    ("embedded_chunks", "INTEGER NOT NULL DEFAULT 0"),
+]
+
 _MESSAGE_MIGRATIONS: list[tuple[str, str]] = [
     ("session_id", "TEXT NOT NULL DEFAULT 'default'"),
     ("commit_sha", "TEXT"),
@@ -82,7 +89,12 @@ def _get_existing_columns(conn: sqlite3.Connection, table: str) -> set[str]:
 
 
 def _apply_migrations(conn: sqlite3.Connection) -> None:
-    """Safely add Day 3 Part 2 columns/indexes to older SQLite databases."""
+    """Safely add backward-compatible columns/indexes to older SQLite databases."""
+    repo_cols = _get_existing_columns(conn, "repositories")
+    for col_name, col_def in _REPO_MIGRATIONS:
+        if col_name not in repo_cols:
+            conn.execute(f"ALTER TABLE repositories ADD COLUMN {col_name} {col_def}")
+
     msg_cols = _get_existing_columns(conn, "messages")
     for col_name, col_def in _MESSAGE_MIGRATIONS:
         if col_name not in msg_cols:

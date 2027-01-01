@@ -18,6 +18,8 @@ export interface Repository {
   status: RepoStatus;
   file_count: number;
   chunk_count: number;
+  total_chunks: number;
+  embedded_chunks: number;
   skipped_file_count: number;
   error_message: string | null;
   created_at: string;

@@ -22,6 +22,8 @@ const READY_REPO: Repository = {
   status: "ready",
   file_count: 14,
   chunk_count: 217,
+  total_chunks: 217,
+  embedded_chunks: 217,
   skipped_file_count: 6,
   error_message: null,
   created_at: "2026-12-25 10:00:00",
@@ -120,6 +122,61 @@ describe("Repository Ingestion & Listing", () => {
       expect(getRepoSpy).toHaveBeenCalledTimes(2);
     });
     expect(await screen.findByText("Ready")).toBeInTheDocument();
+    vi.useRealTimers();
+  });
+
+  it("keeps polling past 5 minutes and displays live embedding progress", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(repoPilotApi, "listRepositories").mockResolvedValue({
+      repositories: [],
+      total: 0,
+    });
+    vi.spyOn(repoPilotApi, "listMessages").mockResolvedValue({
+      repository_id: "repo_1",
+      session_id: null,
+      messages: [],
+      total: 0,
+      limit: 100,
+      offset: 0,
+    });
+
+    let calls = 0;
+    vi.spyOn(repoPilotApi, "getRepository").mockImplementation(async () => {
+      calls += 1;
+      if (calls < 125) {
+        return {
+          ...READY_REPO,
+          status: "embedding",
+          total_chunks: 200,
+          embedded_chunks: Math.min(200, calls),
+        };
+      }
+      return READY_REPO;
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/repositories/repo_1"]}>
+        <Routes>
+          <Route path="/repositories/:repoId" element={<RepositoryWorkspacePage />} />
+        </Routes>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText("Embedding 1 / 200 chunks")).toBeInTheDocument();
+    expect(screen.getByRole("progressbar", { name: /embedding progress/i })).toHaveAttribute(
+      "aria-valuenow",
+      "1"
+    );
+
+    for (let i = 0; i < 125; i += 1) {
+      await vi.advanceTimersByTimeAsync(2500);
+    }
+
+    expect(await screen.findByText("Ready")).toBeInTheDocument();
+    expect(calls).toBe(125);
+    expect(
+      screen.queryByText(/automatic status polling paused/i)
+    ).not.toBeInTheDocument();
     vi.useRealTimers();
   });
 
