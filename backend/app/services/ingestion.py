@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import shutil
 from pathlib import Path
 
@@ -16,11 +18,47 @@ from app.db.repository import (
 )
 from app.services.chunker import CodeChunk, chunk_file
 from app.services.embedder import Embedder, get_embedder
-from app.services.file_filter import filter_extracted_repo, safe_extract_zip
+from app.services.file_filter import (
+    EXTENSION_LANGUAGES,
+    IGNORED_DIRS,
+    IGNORED_FILENAMES,
+    IGNORED_SUFFIXES,
+    SENSITIVE_DATA_EXTENSIONS,
+    SENSITIVE_EXACT_NAMES,
+    SENSITIVE_EXTENSIONS,
+    SENSITIVE_KEYWORDS,
+    SENSITIVE_PREFIXES,
+    SPECIAL_FILENAMES,
+    filter_extracted_repo,
+    safe_extract_zip,
+)
 from app.services.github_client import GitHubClient, parse_github_url
 from app.services.vector_store import VectorStore
 
 logger = get_logger(__name__)
+
+
+def compute_indexing_fingerprint(settings: Settings) -> str:
+    """Compute a deterministic hash of chunking and file-filter configuration."""
+    payload = {
+        "chunk_max_lines": settings.chunk_max_lines,
+        "chunk_window_lines": settings.chunk_window_lines,
+        "chunk_overlap_lines": settings.chunk_overlap_lines,
+        "max_files_per_repo": settings.max_files_per_repo,
+        "max_file_size_kb": settings.max_file_size_kb,
+        "extension_languages": sorted(EXTENSION_LANGUAGES.items()),
+        "special_filenames": sorted(SPECIAL_FILENAMES.items()),
+        "ignored_dirs": sorted(IGNORED_DIRS),
+        "ignored_filenames": sorted(IGNORED_FILENAMES),
+        "ignored_suffixes": list(IGNORED_SUFFIXES),
+        "sensitive_exact_names": sorted(SENSITIVE_EXACT_NAMES),
+        "sensitive_extensions": sorted(SENSITIVE_EXTENSIONS),
+        "sensitive_prefixes": list(SENSITIVE_PREFIXES),
+        "sensitive_data_extensions": sorted(SENSITIVE_DATA_EXTENSIONS),
+        "sensitive_keywords": list(SENSITIVE_KEYWORDS),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha1(encoded).hexdigest()[:16]
 
 
 def _build_default_github_client(settings: Settings) -> GitHubClient:
@@ -69,6 +107,10 @@ class IngestionService:
 
         existing_row = get_repository_by_id(db_path, repo_id)
         previous_commit_sha = existing_row["commit_sha"] if existing_row else None
+        previous_fingerprint = (
+            existing_row.get("indexing_fingerprint") if existing_row else None
+        )
+        current_fingerprint = compute_indexing_fingerprint(self._settings)
 
         try:
             ref = parse_github_url(repo_url)
@@ -94,14 +136,17 @@ class IngestionService:
             meta = self._github_client.fetch_repo_metadata(ref)
             commit_sha = self._github_client.resolve_commit_sha(ref, meta.default_branch)
 
-            # Clear old vectors when commit SHA changed or when an un-tracked collection exists.
+            # Clear old vectors when commit SHA or indexing config changed, or when untracked.
             if not reindex:
                 commit_changed = bool(previous_commit_sha and previous_commit_sha != commit_sha)
-                orphan_collection = (
-                    previous_commit_sha is None
+                config_changed = bool(
+                    previous_fingerprint and previous_fingerprint != current_fingerprint
+                )
+                untracked_collection = (
+                    (previous_commit_sha is None or previous_fingerprint is None)
                     and self._vector_store.collection_exists(repo_id)
                 )
-                if commit_changed or orphan_collection:
+                if commit_changed or config_changed or untracked_collection:
                     try:
                         self._vector_store.delete_collection(repo_id)
                     except RepoPilotError:
@@ -114,6 +159,7 @@ class IngestionService:
                 repo_id,
                 default_branch=meta.default_branch,
                 commit_sha=commit_sha,
+                indexing_fingerprint=current_fingerprint,
                 description=meta.description,
                 primary_language=meta.primary_language,
             )

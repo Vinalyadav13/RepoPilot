@@ -8,7 +8,7 @@ from typing import Any
 
 from app.core.errors import DatabaseError
 from app.core.logging import get_logger
-from app.db.sqlite import get_connection
+from app.db.sqlite import IN_PROGRESS_STATUSES, get_connection
 
 logger = get_logger(__name__)
 
@@ -24,6 +24,7 @@ _UPDATABLE_COLUMNS = frozenset(
         "total_chunks",
         "embedded_chunks",
         "skipped_file_count",
+        "indexing_fingerprint",
         "error_message",
         "overview_json",
         "file_tree_text",
@@ -109,29 +110,41 @@ def reset_repository_for_reindex(
     repo_id: str,
     *,
     preserve_progress: bool = False,
+    require_not_in_progress: bool = False,
 ) -> dict[str, Any] | None:
     """Reset repository status before re-indexing or resuming a failed job.
 
     When preserve_progress=True (retry without explicit reindex), commit_sha,
-    total_chunks, and embedded_chunks are kept so IngestionService can compare
-    the resolved commit SHA and resume missing chunks safely.
+    indexing_fingerprint, total_chunks, and embedded_chunks are kept so
+    IngestionService can verify compatibility and resume missing chunks safely.
+
+    When require_not_in_progress=True, the UPDATE atomically succeeds only if
+    the repository is not currently in an active ingestion status; returns None
+    if another worker already claimed it.
     """
+    where_clause = "id = ?"
+    params: list[Any] = [repo_id]
+    if require_not_in_progress:
+        placeholders = ", ".join("?" for _ in IN_PROGRESS_STATUSES)
+        where_clause += f" AND status NOT IN ({placeholders})"
+        params.extend(IN_PROGRESS_STATUSES)
+
     conn = get_connection(db_path)
     try:
         if preserve_progress:
-            conn.execute(
-                """
+            cursor = conn.execute(
+                f"""
                 UPDATE repositories
                 SET status = 'pending',
                     error_message = NULL,
                     updated_at = datetime('now')
-                WHERE id = ?
+                WHERE {where_clause}
                 """,
-                (repo_id,),
+                params,
             )
         else:
-            conn.execute(
-                """
+            cursor = conn.execute(
+                f"""
                 UPDATE repositories
                 SET status = 'pending',
                     default_branch = NULL,
@@ -143,15 +156,18 @@ def reset_repository_for_reindex(
                     total_chunks = 0,
                     embedded_chunks = 0,
                     skipped_file_count = 0,
+                    indexing_fingerprint = NULL,
                     error_message = NULL,
                     overview_json = NULL,
                     file_tree_text = NULL,
                     updated_at = datetime('now')
-                WHERE id = ?
+                WHERE {where_clause}
                 """,
-                (repo_id,),
+                params,
             )
         conn.commit()
+        if require_not_in_progress and cursor.rowcount == 0:
+            return None
         row = conn.execute(
             "SELECT * FROM repositories WHERE id = ?",
             (repo_id,),

@@ -580,6 +580,60 @@ def test_explicit_reindex_reembeds_all_chunks(tmp_path: Path) -> None:
         vector_store.close()
 
 
+def test_config_fingerprint_change_deletes_old_vectors_and_reembeds(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    url = _setup_repo(settings)
+    vector_store = VectorStore(settings.chroma_persist_dir)
+
+    try:
+        # Partial failure stores 2 chunks with initial chunking/filter fingerprint.
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=_fake_embedder(batch_size=2, fail_on_call=2),
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+        first_row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert first_row is not None
+        assert first_row["indexing_fingerprint"]
+        assert vector_store.count("repo1") == 2
+
+        # Change chunk_max_lines while keeping the same commit SHA.
+        changed_settings = Settings(
+            sqlite_db_path=settings.sqlite_db_path,
+            chroma_persist_dir=settings.chroma_persist_dir,
+            temp_dir=settings.temp_dir,
+            embedding_batch_size=2,
+            chunk_max_lines=settings.chunk_max_lines + 10,
+        )
+        embedded_count = 0
+        embedder = _fake_embedder(batch_size=2)
+        orig_embed = embedder.embed_texts
+
+        def _spy_embed(texts, **kwargs):
+            nonlocal embedded_count
+            embedded_count += len(texts)
+            return orig_embed(texts, **kwargs)
+
+        embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+
+        IngestionService(
+            settings=changed_settings,
+            github_client=_FakeGitHubClient(),
+            embedder=embedder,
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+
+        row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert row is not None
+        assert row["status"] == "ready"
+        assert row["indexing_fingerprint"] != first_row["indexing_fingerprint"]
+        assert embedded_count == 4
+        assert vector_store.count("repo1") == 4
+    finally:
+        vector_store.close()
+
+
 def test_preflight_delete_failure_aborts_ingestion_without_downloading(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)

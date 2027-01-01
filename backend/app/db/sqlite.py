@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS repositories (
     total_chunks INTEGER NOT NULL DEFAULT 0,
     embedded_chunks INTEGER NOT NULL DEFAULT 0,
     skipped_file_count INTEGER NOT NULL DEFAULT 0,
+    indexing_fingerprint TEXT,
     error_message TEXT,
     overview_json TEXT,
     file_tree_text TEXT,
@@ -69,6 +70,7 @@ CREATE INDEX IF NOT EXISTS idx_citations_message_id ON citations (message_id);
 _REPO_MIGRATIONS: list[tuple[str, str]] = [
     ("total_chunks", "INTEGER NOT NULL DEFAULT 0"),
     ("embedded_chunks", "INTEGER NOT NULL DEFAULT 0"),
+    ("indexing_fingerprint", "TEXT"),
 ]
 
 _MESSAGE_MIGRATIONS: list[tuple[str, str]] = [

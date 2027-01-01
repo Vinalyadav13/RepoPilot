@@ -9,13 +9,14 @@ from pathlib import Path
 from fastapi import APIRouter, BackgroundTasks, Depends, Response, status
 
 from app.core.config import Settings, get_settings
-from app.core.errors import RepoConflictError, RepoNotFoundError
+from app.core.errors import RepoConflictError, RepoNotFoundError, RepoPilotError
 from app.db.repository import (
     create_repository,
     delete_repository,
     get_repository_by_id,
     get_repository_by_url,
     list_repositories,
+    mark_repository_failed,
     reset_repository_for_reindex,
 )
 from app.db.sqlite import IN_PROGRESS_STATUSES
@@ -73,16 +74,27 @@ def ingest_repository(
                 message="Repository already indexed. Pass reindex=true to rebuild.",
             )
 
+        # Atomically claim the repository so concurrent requests cannot start duplicate jobs.
+        row = reset_repository_for_reindex(
+            db_path,
+            existing["id"],
+            preserve_progress=not payload.reindex,
+            require_not_in_progress=True,
+        )
+        if row is None:
+            raise RepoConflictError(
+                "Repository is currently being indexed. Poll its status instead."
+            )
+
         if payload.reindex:
-            # Explicit re-index clears previous vectors and progress.
-            vector_store.delete_collection(existing["id"])
-            row = reset_repository_for_reindex(db_path, existing["id"], preserve_progress=False)
-            assert row is not None
+            # Explicit re-index clears previous vectors after claiming ownership.
+            try:
+                vector_store.delete_collection(existing["id"])
+            except RepoPilotError as exc:
+                mark_repository_failed(db_path, existing["id"], exc.detail)
+                raise
             message = "Re-indexing started."
         else:
-            # Retry of a failed job preserves commit_sha and vectors so missing chunks resume.
-            row = reset_repository_for_reindex(db_path, existing["id"], preserve_progress=True)
-            assert row is not None
             message = "Retry ingestion started."
     else:
         repo_id = uuid.uuid4().hex[:12]

@@ -88,6 +88,50 @@ def _make_client(tmp_path: Path):
     return app, settings, store
 
 
+def test_atomic_claim_prevents_concurrent_retry_jobs(tmp_path: Path) -> None:
+    import threading
+    from app.db.repository import mark_repository_failed, reset_repository_for_reindex
+
+    settings = Settings(sqlite_db_path=str(tmp_path / "race.db"))
+    init_db(settings.sqlite_db_path)
+    create_repository(
+        settings.sqlite_db_path,
+        repo_id="repo_race",
+        repo_url="https://github.com/octocat/race",
+        owner="octocat",
+        name="race",
+    )
+    mark_repository_failed(settings.sqlite_db_path, "repo_race", "429 rate limit")
+
+    barrier = threading.Barrier(2)
+    results: list[dict | None] = []
+    lock = threading.Lock()
+
+    def _claim() -> None:
+        barrier.wait()
+        claimed = reset_repository_for_reindex(
+            settings.sqlite_db_path,
+            "repo_race",
+            preserve_progress=True,
+            require_not_in_progress=True,
+        )
+        with lock:
+            results.append(claimed)
+
+    t1 = threading.Thread(target=_claim)
+    t2 = threading.Thread(target=_claim)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+
+    winners = [r for r in results if r is not None]
+    losers = [r for r in results if r is None]
+    assert len(winners) == 1
+    assert len(losers) == 1
+    assert winners[0]["status"] == "pending"
+
+
 def test_ingest_list_get_reindex_and_delete_flow(tmp_path: Path) -> None:
     app, settings, store = _make_client(tmp_path)
     init_db(settings.sqlite_db_path)
