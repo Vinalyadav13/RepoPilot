@@ -73,11 +73,17 @@ def ingest_repository(
                 message="Repository already indexed. Pass reindex=true to rebuild.",
             )
 
-        # Clean previous vectors before re-indexing or retrying a failed job.
-        vector_store.delete_collection(existing["id"])
-        row = reset_repository_for_reindex(db_path, existing["id"])
-        assert row is not None
-        message = "Re-indexing started." if payload.reindex else "Retry ingestion started."
+        if payload.reindex:
+            # Explicit re-index clears previous vectors and progress.
+            vector_store.delete_collection(existing["id"])
+            row = reset_repository_for_reindex(db_path, existing["id"], preserve_progress=False)
+            assert row is not None
+            message = "Re-indexing started."
+        else:
+            # Retry of a failed job preserves commit_sha and vectors so missing chunks resume.
+            row = reset_repository_for_reindex(db_path, existing["id"], preserve_progress=True)
+            assert row is not None
+            message = "Retry ingestion started."
     else:
         repo_id = uuid.uuid4().hex[:12]
         row = create_repository(
@@ -89,7 +95,12 @@ def ingest_repository(
         )
         message = "Ingestion started."
 
-    background_tasks.add_task(ingestion_service.run_ingestion, row["id"], ref.canonical_url)
+    background_tasks.add_task(
+        ingestion_service.run_ingestion,
+        row["id"],
+        ref.canonical_url,
+        reindex=payload.reindex,
+    )
     return IngestRepoResponse(
         id=row["id"],
         owner=row["owner"],

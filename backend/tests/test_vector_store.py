@@ -205,6 +205,9 @@ def test_collection_namespacing_prevents_mixing_models_and_dimensions(tmp_path: 
 
         assert store_local.count("repo1") == 1
         assert store_gem.count("repo1") == 1
+        assert store_local.get_existing_ids("repo1") == {"repo1_c0"}
+        assert store_gem.get_existing_ids("repo1") == {"repo1_c0"}
+        assert store_gem.get_existing_ids("missing_repo") == set()
         assert store_local.query("repo1", [1.0, 0.0, 0.0], top_k=1)[0].content == "local 3d"
         assert store_gem.query("repo1", [1.0, 0.0, 0.0, 0.0], top_k=1)[0].content == "gemini 4d"
     finally:

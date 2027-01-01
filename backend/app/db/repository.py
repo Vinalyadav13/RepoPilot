@@ -104,35 +104,53 @@ def list_repositories(db_path: str) -> list[dict[str, Any]]:
         conn.close()
 
 
-def reset_repository_for_reindex(db_path: str, repo_id: str) -> dict[str, Any] | None:
-    """Reset counts, errors, and cached overview before re-indexing.
+def reset_repository_for_reindex(
+    db_path: str,
+    repo_id: str,
+    *,
+    preserve_progress: bool = False,
+) -> dict[str, Any] | None:
+    """Reset repository status before re-indexing or resuming a failed job.
 
-    Historical messages and citations are intentionally preserved with their
-    original commit_sha.
+    When preserve_progress=True (retry without explicit reindex), commit_sha,
+    total_chunks, and embedded_chunks are kept so IngestionService can compare
+    the resolved commit SHA and resume missing chunks safely.
     """
     conn = get_connection(db_path)
     try:
-        conn.execute(
-            """
-            UPDATE repositories
-            SET status = 'pending',
-                default_branch = NULL,
-                commit_sha = NULL,
-                description = NULL,
-                primary_language = NULL,
-                file_count = 0,
-                chunk_count = 0,
-                total_chunks = 0,
-                embedded_chunks = 0,
-                skipped_file_count = 0,
-                error_message = NULL,
-                overview_json = NULL,
-                file_tree_text = NULL,
-                updated_at = datetime('now')
-            WHERE id = ?
-            """,
-            (repo_id,),
-        )
+        if preserve_progress:
+            conn.execute(
+                """
+                UPDATE repositories
+                SET status = 'pending',
+                    error_message = NULL,
+                    updated_at = datetime('now')
+                WHERE id = ?
+                """,
+                (repo_id,),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE repositories
+                SET status = 'pending',
+                    default_branch = NULL,
+                    commit_sha = NULL,
+                    description = NULL,
+                    primary_language = NULL,
+                    file_count = 0,
+                    chunk_count = 0,
+                    total_chunks = 0,
+                    embedded_chunks = 0,
+                    skipped_file_count = 0,
+                    error_message = NULL,
+                    overview_json = NULL,
+                    file_tree_text = NULL,
+                    updated_at = datetime('now')
+                WHERE id = ?
+                """,
+                (repo_id,),
+            )
         conn.commit()
         row = conn.execute(
             "SELECT * FROM repositories WHERE id = ?",
@@ -164,18 +182,24 @@ def update_repository_fields(db_path: str, repo_id: str, **fields: Any) -> None:
         conn.close()
 
 
-def mark_repository_failed(db_path: str, repo_id: str, error_message: str) -> None:
-    """Mark repository ingestion failed and clear incomplete counts."""
-    update_repository_fields(
-        db_path,
-        repo_id,
-        status="failed",
-        file_count=0,
-        chunk_count=0,
-        total_chunks=0,
-        embedded_chunks=0,
-        error_message=error_message[:500],
-    )
+def mark_repository_failed(
+    db_path: str,
+    repo_id: str,
+    error_message: str,
+    *,
+    total_chunks: int | None = None,
+    embedded_chunks: int | None = None,
+) -> None:
+    """Mark repository ingestion failed, optionally preserving embedding progress."""
+    fields: dict[str, Any] = {
+        "status": "failed",
+        "file_count": 0,
+        "chunk_count": 0,
+        "total_chunks": 0 if total_chunks is None else total_chunks,
+        "embedded_chunks": 0 if embedded_chunks is None else embedded_chunks,
+        "error_message": error_message[:500],
+    }
+    update_repository_fields(db_path, repo_id, **fields)
 
 
 def mark_repository_ready(

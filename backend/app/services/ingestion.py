@@ -9,6 +9,7 @@ from app.core.config import Settings, get_settings
 from app.core.errors import InvalidRepoContentError, RepoPilotError
 from app.core.logging import get_logger
 from app.db.repository import (
+    get_repository_by_id,
     mark_repository_failed,
     mark_repository_ready,
     update_repository_fields,
@@ -54,27 +55,33 @@ class IngestionService:
     def vector_store(self) -> VectorStore:
         return self._vector_store
 
-    def run_ingestion(self, repo_id: str, repo_url: str) -> None:
-        """Execute full ingestion pipeline with strict failure cleanup."""
+    def run_ingestion(self, repo_id: str, repo_url: str, *, reindex: bool = False) -> None:
+        """Execute ingestion pipeline with resumable embedding and strict cleanup."""
         db_path = self._settings.sqlite_db_path
         job_temp_dir = Path(self._settings.temp_dir) / repo_id
         zip_path = job_temp_dir / "repo.zip"
         extract_dir = job_temp_dir / "extracted"
         chroma_touched = False
         preflight_delete_failed = False
+        in_embedding_stage = False
+        total_chunks = 0
+        total_stored = 0
+
+        existing_row = get_repository_by_id(db_path, repo_id)
+        previous_commit_sha = existing_row["commit_sha"] if existing_row else None
 
         try:
             ref = parse_github_url(repo_url)
             job_temp_dir.mkdir(parents=True, exist_ok=True)
 
-            # Clear any stale vectors before re-indexing begins (even for direct calls).
-            # If deletion itself fails, abort immediately so stale data is not assumed gone.
-            try:
-                self._vector_store.delete_collection(repo_id)
-            except RepoPilotError:
-                preflight_delete_failed = True
-                raise
-            chroma_touched = True
+            # Clear old vectors immediately on explicit re-index.
+            if reindex:
+                try:
+                    self._vector_store.delete_collection(repo_id)
+                except RepoPilotError:
+                    preflight_delete_failed = True
+                    raise
+                chroma_touched = True
 
             # Stage 1: Fetch metadata, pin commit SHA, download & safely filter files.
             update_repository_fields(
@@ -86,6 +93,22 @@ class IngestionService:
             )
             meta = self._github_client.fetch_repo_metadata(ref)
             commit_sha = self._github_client.resolve_commit_sha(ref, meta.default_branch)
+
+            # Clear old vectors when commit SHA changed or when an un-tracked collection exists.
+            if not reindex:
+                commit_changed = bool(previous_commit_sha and previous_commit_sha != commit_sha)
+                orphan_collection = (
+                    previous_commit_sha is None
+                    and self._vector_store.collection_exists(repo_id)
+                )
+                if commit_changed or orphan_collection:
+                    try:
+                        self._vector_store.delete_collection(repo_id)
+                    except RepoPilotError:
+                        preflight_delete_failed = True
+                        raise
+                    chroma_touched = True
+
             update_repository_fields(
                 db_path,
                 repo_id,
@@ -129,20 +152,33 @@ class IngestionService:
                     "No code chunks could be generated from repository files."
                 )
 
-            # Stage 3: Embed in small batches and persist to ChromaDB.
+            # Stage 3: Resume missing chunks only, persisting each batch to ChromaDB.
             total_chunks = len(all_chunks)
+            existing_ids = set() if reindex else self._vector_store.get_existing_ids(repo_id)
+            missing_chunks = [c for c in all_chunks if c.chunk_id not in existing_ids]
+            total_stored = total_chunks - len(missing_chunks)
+
             update_repository_fields(
                 db_path,
                 repo_id,
                 status="embedding",
                 total_chunks=total_chunks,
-                embedded_chunks=0,
+                embedded_chunks=total_stored,
             )
+            in_embedding_stage = True
+            chroma_touched = True
+
+            if total_stored > 0:
+                logger.info(
+                    "Resuming embedding for %s: skipping %d existing chunk(s), %d remaining.",
+                    repo_id,
+                    total_stored,
+                    len(missing_chunks),
+                )
 
             batch_size = self._settings.embedding_batch_size
-            total_stored = 0
-            for start in range(0, total_chunks, batch_size):
-                chunk_batch = all_chunks[start : start + batch_size]
+            for start in range(0, len(missing_chunks), batch_size):
+                chunk_batch = missing_chunks[start : start + batch_size]
                 texts = [chunk.embedding_text for chunk in chunk_batch]
                 vectors = self._embedder.embed_texts(texts)
                 total_stored += self._vector_store.upsert_chunks(
@@ -178,23 +214,43 @@ class IngestionService:
         except RepoPilotError as exc:
             logger.warning("Ingestion failed for %s [%s]: %s", repo_id, exc.error_code, exc.detail)
             error_detail = exc.detail
-            if chroma_touched and not preflight_delete_failed:
-                try:
-                    self._vector_store.delete_collection(repo_id)
-                except RepoPilotError:
-                    logger.error("Vector cleanup failed after ingestion error for %s.", repo_id)
-                    error_detail = f"{error_detail} (Vector cleanup failed; retry required.)"
-            mark_repository_failed(db_path, repo_id, error_detail)
+            if in_embedding_stage:
+                # Preserve already-embedded chunks so a retry resumes missing batches.
+                mark_repository_failed(
+                    db_path,
+                    repo_id,
+                    error_detail,
+                    total_chunks=total_chunks,
+                    embedded_chunks=total_stored,
+                )
+            else:
+                if chroma_touched and not preflight_delete_failed:
+                    try:
+                        self._vector_store.delete_collection(repo_id)
+                    except RepoPilotError:
+                        logger.error("Vector cleanup failed after ingestion error for %s.", repo_id)
+                        error_detail = f"{error_detail} (Vector cleanup failed; retry required.)"
+                mark_repository_failed(db_path, repo_id, error_detail)
         except Exception as exc:
             logger.exception("Unexpected ingestion failure for %s: %s", repo_id, type(exc).__name__)
             error_detail = f"Ingestion failed unexpectedly ({type(exc).__name__})."
-            if chroma_touched and not preflight_delete_failed:
-                try:
-                    self._vector_store.delete_collection(repo_id)
-                except RepoPilotError:
-                    logger.error("Vector cleanup failed after unexpected error for %s.", repo_id)
-                    error_detail = f"{error_detail} (Vector cleanup failed; retry required.)"
-            mark_repository_failed(db_path, repo_id, error_detail)
+            if in_embedding_stage:
+                # Preserve already-embedded chunks so a retry resumes missing batches.
+                mark_repository_failed(
+                    db_path,
+                    repo_id,
+                    error_detail,
+                    total_chunks=total_chunks,
+                    embedded_chunks=total_stored,
+                )
+            else:
+                if chroma_touched and not preflight_delete_failed:
+                    try:
+                        self._vector_store.delete_collection(repo_id)
+                    except RepoPilotError:
+                        logger.error("Vector cleanup failed after unexpected error for %s.", repo_id)
+                        error_detail = f"{error_detail} (Vector cleanup failed; retry required.)"
+                mark_repository_failed(db_path, repo_id, error_detail)
         finally:
             shutil.rmtree(job_temp_dir, ignore_errors=True)
 

@@ -235,6 +235,25 @@ class VectorStore:
             return 0
         return int(collection.count())
 
+    def get_existing_ids(self, repo_id: str) -> set[str]:
+        """Return chunk IDs already persisted for a repository collection."""
+        collection = self._get_existing_collection(repo_id)
+        if collection is None:
+            return set()
+        try:
+            raw = collection.get(include=[])
+            return set(raw.get("ids") or [])
+        except Exception as exc:
+            logger.exception(
+                "ChromaDB get_existing_ids failed for %s: %s",
+                repo_id,
+                type(exc).__name__,
+            )
+            raise RepoPilotError(
+                "Failed to read existing chunk IDs from ChromaDB.",
+                error_code="VECTOR_STORE_ERROR",
+            ) from exc
+
     def delete_collection(self, repo_id: str) -> bool:
         """Delete a repository's ChromaDB collection if it exists.
 

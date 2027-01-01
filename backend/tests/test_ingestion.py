@@ -51,9 +51,11 @@ class _FakeGitHubClient:
         *,
         entries: dict[str, str] | None = None,
         fail_download: Exception | None = None,
+        commit_sha: str = SAMPLE_SHA,
     ) -> None:
         self._entries = entries if entries is not None else _sample_entries()
         self._fail_download = fail_download
+        self._commit_sha = commit_sha
 
     def fetch_repo_metadata(self, ref) -> RepoMetadata:
         return RepoMetadata(
@@ -68,7 +70,7 @@ class _FakeGitHubClient:
         )
 
     def resolve_commit_sha(self, _ref, _branch: str) -> str:
-        return SAMPLE_SHA
+        return self._commit_sha
 
     def download_zipball(self, _ref, _commit_sha: str, dest_path: Path) -> int:
         if self._fail_download is not None:
@@ -271,33 +273,63 @@ def test_failure_during_chunking_cleans_temp_and_marks_failed(
         vector_store.close()
 
 
-def test_failure_during_second_embed_batch_deletes_partial_collection(tmp_path: Path) -> None:
+def test_failure_during_second_embed_batch_preserves_vectors_and_resumes(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
     vector_store = VectorStore(settings.chroma_persist_dir)
-    # 4 chunks with batch_size=2 -> batch 1 stored in Chroma, batch 2 crashes!
-    embedder = _fake_embedder(batch_size=2, fail_on_call=2)
+    # 4 chunks with batch_size=2 -> batch 1 stored in Chroma, batch 2 crashes.
+    failing_embedder = _fake_embedder(batch_size=2, fail_on_call=2)
 
-    service = IngestionService(
-        settings=settings,
-        github_client=_FakeGitHubClient(),
-        embedder=embedder,
-        vector_store=vector_store,
-    )
     try:
-        service.run_ingestion("repo1", url)
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=failing_embedder,
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert row is not None
         assert row["status"] == "failed"
         assert row["chunk_count"] == 0
         assert row["file_count"] == 0
+        assert row["embedded_chunks"] == 2
+        assert row["total_chunks"] == 4
+        assert vector_store.count("repo1") == 2
         assert not (Path(settings.temp_dir) / "repo1").exists()
-        assert vector_store.collection_exists("repo1") is False
+
+        # Retry skips the 2 existing chunk IDs and embeds only the remaining 2 chunks.
+        embedded_batches: list[list[str]] = []
+        resume_embedder = _fake_embedder(batch_size=2)
+        orig_embed = resume_embedder.embed_texts
+
+        def _spy_embed(texts, **kwargs):
+            embedded_batches.append(list(texts))
+            return orig_embed(texts, **kwargs)
+
+        resume_embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=resume_embedder,
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+
+        ready_row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert ready_row is not None
+        assert ready_row["status"] == "ready"
+        assert ready_row["chunk_count"] == 4
+        assert ready_row["total_chunks"] == 4
+        assert ready_row["embedded_chunks"] == 4
+        assert vector_store.count("repo1") == 4
+        assert len(embedded_batches) == 1
+        assert len(embedded_batches[0]) == 2
     finally:
         vector_store.close()
 
 
-def test_failure_during_vector_upsert_deletes_partial_collection_and_retry_succeeds(
+def test_failure_during_vector_upsert_preserves_batch_and_retry_resumes(
     tmp_path: Path,
 ) -> None:
     settings = _make_settings(tmp_path)
@@ -318,34 +350,46 @@ def test_failure_during_vector_upsert_deletes_partial_collection_and_retry_succe
     flaky_store = _FlakyVectorStore(settings.chroma_persist_dir)
     embedder = _fake_embedder(batch_size=2)
 
-    service = IngestionService(
-        settings=settings,
-        github_client=_FakeGitHubClient(),
-        embedder=embedder,
-        vector_store=flaky_store,
-    )
     try:
-        # First attempt fails on second upsert batch after batch 1 succeeded.
-        service.run_ingestion("repo1", url)
-        failed_row = get_repository_by_id(settings.sqlite_db_path, "repo1")
-        assert failed_row is not None
-        assert failed_row["status"] == "failed"
-        assert flaky_store.collection_exists("repo1") is False
-        assert not (Path(settings.temp_dir) / "repo1").exists()
-
-        # Retry succeeds cleanly with real VectorStore.
-        retry_service = IngestionService(
+        IngestionService(
             settings=settings,
             github_client=_FakeGitHubClient(),
             embedder=embedder,
+            vector_store=flaky_store,
+        ).run_ingestion("repo1", url)
+
+        failed_row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert failed_row is not None
+        assert failed_row["status"] == "failed"
+        assert failed_row["embedded_chunks"] == 2
+        assert failed_row["total_chunks"] == 4
+        assert real_store.count("repo1") == 2
+        assert not (Path(settings.temp_dir) / "repo1").exists()
+
+        # Retry embeds only the 2 missing chunks.
+        retry_embedder = _fake_embedder(batch_size=2)
+        embed_count = 0
+        orig_embed = retry_embedder.embed_texts
+
+        def _spy_embed(texts, **kwargs):
+            nonlocal embed_count
+            embed_count += len(texts)
+            return orig_embed(texts, **kwargs)
+
+        retry_embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=retry_embedder,
             vector_store=real_store,
-        )
-        retry_service.run_ingestion("repo1", url)
+        ).run_ingestion("repo1", url)
+
         ready_row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert ready_row is not None
         assert ready_row["status"] == "ready"
-        assert real_store.count("repo1") == ready_row["chunk_count"]
-        assert ready_row["chunk_count"] >= 3
+        assert real_store.count("repo1") == ready_row["chunk_count"] == 4
+        assert embed_count == 2
     finally:
         flaky_store.close()
         real_store.close()
@@ -399,7 +443,7 @@ def test_direct_reindex_failure_during_fetch_clears_old_chroma_collection(tmp_pa
             ),
             embedder=embedder,
             vector_store=vector_store,
-        ).run_ingestion("repo1", url)
+        ).run_ingestion("repo1", url, reindex=True)
 
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert row is not None
@@ -437,7 +481,7 @@ def test_direct_reindex_failure_during_chunking_clears_old_chroma_collection(
             github_client=_FakeGitHubClient(),
             embedder=embedder,
             vector_store=vector_store,
-        ).run_ingestion("repo1", url)
+        ).run_ingestion("repo1", url, reindex=True)
 
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert row is not None
@@ -445,6 +489,93 @@ def test_direct_reindex_failure_during_chunking_clears_old_chroma_collection(
         assert row["chunk_count"] == 0
         assert vector_store.collection_exists("repo1") is False
         assert not (Path(settings.temp_dir) / "repo1").exists()
+    finally:
+        vector_store.close()
+
+
+def test_commit_change_deletes_old_vectors_and_reembeds_all_chunks(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    url = _setup_repo(settings)
+    vector_store = VectorStore(settings.chroma_persist_dir)
+
+    try:
+        # Partial failure on commit SAMPLE_SHA leaves 2 chunks stored.
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(commit_sha=SAMPLE_SHA),
+            embedder=_fake_embedder(batch_size=2, fail_on_call=2),
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+        assert vector_store.count("repo1") == 2
+
+        # Retry against a DIFFERENT commit SHA must wipe old vectors and embed all 4 chunks.
+        new_sha = "c" * 40
+        embedded_count = 0
+        embedder = _fake_embedder(batch_size=2)
+        orig_embed = embedder.embed_texts
+
+        def _spy_embed(texts, **kwargs):
+            nonlocal embedded_count
+            embedded_count += len(texts)
+            return orig_embed(texts, **kwargs)
+
+        embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(commit_sha=new_sha),
+            embedder=embedder,
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+
+        row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert row is not None
+        assert row["status"] == "ready"
+        assert row["commit_sha"] == new_sha
+        assert row["chunk_count"] == 4
+        assert embedded_count == 4
+        assert vector_store.count("repo1") == 4
+    finally:
+        vector_store.close()
+
+
+def test_explicit_reindex_reembeds_all_chunks(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    url = _setup_repo(settings)
+    vector_store = VectorStore(settings.chroma_persist_dir)
+
+    try:
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=_fake_embedder(batch_size=2),
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url)
+        assert vector_store.count("repo1") == 4
+
+        embedded_count = 0
+        embedder = _fake_embedder(batch_size=2)
+        orig_embed = embedder.embed_texts
+
+        def _spy_embed(texts, **kwargs):
+            nonlocal embedded_count
+            embedded_count += len(texts)
+            return orig_embed(texts, **kwargs)
+
+        embedder.embed_texts = _spy_embed  # type: ignore[method-assign]
+
+        IngestionService(
+            settings=settings,
+            github_client=_FakeGitHubClient(),
+            embedder=embedder,
+            vector_store=vector_store,
+        ).run_ingestion("repo1", url, reindex=True)
+
+        row = get_repository_by_id(settings.sqlite_db_path, "repo1")
+        assert row is not None
+        assert row["status"] == "ready"
+        assert embedded_count == 4
+        assert vector_store.count("repo1") == 4
     finally:
         vector_store.close()
 
@@ -476,7 +607,7 @@ def test_preflight_delete_failure_aborts_ingestion_without_downloading(tmp_path:
             github_client=_TrackingGitHub(),
             embedder=embedder,
             vector_store=failing_store,
-        ).run_ingestion("repo1", url)
+        ).run_ingestion("repo1", url, reindex=True)
 
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert row is not None
@@ -489,7 +620,9 @@ def test_preflight_delete_failure_aborts_ingestion_without_downloading(tmp_path:
         failing_store.close()
 
 
-def test_cleanup_delete_failure_is_reported_in_error_message(tmp_path: Path) -> None:
+def test_cleanup_delete_failure_is_reported_in_error_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     settings = _make_settings(tmp_path)
     url = _setup_repo(settings)
 
@@ -507,8 +640,12 @@ def test_cleanup_delete_failure_is_reported_in_error_message(tmp_path: Path) -> 
                 )
             return super().delete_collection(repo_id)
 
+    def _boom_chunk(*_args, **_kwargs):
+        raise RuntimeError("chunk failure triggers cleanup")
+
+    monkeypatch.setattr("app.services.ingestion.chunk_file", _boom_chunk)
     store = _FailSecondDeleteStore(settings.chroma_persist_dir)
-    embedder = _fake_embedder(batch_size=2, fail_on_call=2)
+    embedder = _fake_embedder(batch_size=2)
 
     try:
         IngestionService(
@@ -516,7 +653,7 @@ def test_cleanup_delete_failure_is_reported_in_error_message(tmp_path: Path) -> 
             github_client=_FakeGitHubClient(),
             embedder=embedder,
             vector_store=store,
-        ).run_ingestion("repo1", url)
+        ).run_ingestion("repo1", url, reindex=True)
 
         row = get_repository_by_id(settings.sqlite_db_path, "repo1")
         assert row is not None
