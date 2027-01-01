@@ -228,16 +228,17 @@ def _validate_member_path(member_name: str) -> PurePosixPath:
     return posix_path
 
 
-def _is_symlink_or_special(info: zipfile.ZipInfo) -> bool:
+def _is_symlink(info: zipfile.ZipInfo) -> bool:
+    mode = info.external_attr >> 16
+    return mode != 0 and stat.S_IFMT(mode) == stat.S_IFLNK
+
+
+def _is_special_file(info: zipfile.ZipInfo) -> bool:
     mode = info.external_attr >> 16
     if mode == 0:
         return False
     file_type = stat.S_IFMT(mode)
-    if file_type == stat.S_IFLNK:
-        return True
-    if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
-        return True
-    return False
+    return file_type not in (0, stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)
 
 
 def safe_extract_zip(
@@ -265,8 +266,11 @@ def safe_extract_zip(
             )
 
         for info in members:
-            if _is_symlink_or_special(info):
-                raise UnsafeArchiveError("Archive contains forbidden symlink or special file.")
+            if _is_symlink(info):
+                logger.warning("Skipping symlink entry in archive: %s", info.filename)
+                continue
+            if _is_special_file(info):
+                raise UnsafeArchiveError("Archive contains forbidden special file.")
 
             posix_path = _validate_member_path(info.filename)
             if not posix_path.parts or posix_path.parts == (".",):

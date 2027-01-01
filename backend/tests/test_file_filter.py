@@ -56,13 +56,26 @@ class TestSafeExtractZip:
         with pytest.raises(UnsafeArchiveError):
             _validate_member_path("safe\x00evil.py")
 
-    def test_rejects_symlink_entry(self, tmp_path: Path) -> None:
+    def test_skips_symlink_entry_and_extracts_safe_siblings(self, tmp_path: Path) -> None:
         zip_path = tmp_path / "sym.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:
             info = zipfile.ZipInfo("owner-repo-sha/link_to_etc")
             info.create_system = 3  # Unix
             info.external_attr = (stat.S_IFLNK | 0o777) << 16
             zf.writestr(info, "/etc/passwd")
+            zf.writestr("owner-repo-sha/src/main.py", "print('safe')\n")
+        out = safe_extract_zip(zip_path, tmp_path / "extracted")
+        assert not (out / "owner-repo-sha/link_to_etc").exists()
+        assert not (out / "owner-repo-sha/link_to_etc").is_symlink()
+        assert (out / "owner-repo-sha/src/main.py").read_text(encoding="utf-8") == "print('safe')\n"
+
+    def test_rejects_fifo_special_file(self, tmp_path: Path) -> None:
+        zip_path = tmp_path / "fifo.zip"
+        with zipfile.ZipFile(zip_path, "w") as zf:
+            info = zipfile.ZipInfo("owner-repo-sha/named_pipe")
+            info.create_system = 3  # Unix
+            info.external_attr = (stat.S_IFIFO | 0o644) << 16
+            zf.writestr(info, "")
         with pytest.raises(UnsafeArchiveError):
             safe_extract_zip(zip_path, tmp_path / "extracted")
 
